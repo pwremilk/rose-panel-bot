@@ -9,16 +9,22 @@ import {
 } from '../src/worker/alerts.js';
 import {
   BLOCKED_DAILY_TTL_SECONDS,
+  BLOCKED_LOG_KEY,
+  MAX_BLOCKED_LOGS,
   assessIncomingRisk,
   assessProbationRisk,
   checkCasBlacklist,
   formatProbationReasons,
   getBlockedDateKey,
   getBlockedSpamCount,
+  getBlockedSpamOverview,
   getBlockedSpamToday,
+  getBlockedUniqueCount,
   isDomainAllowed,
   normalizeAntiSpamText,
+  purgeBlockedUserRecords,
   recordBlockedSpam,
+  sanitizeBlockedLogText,
 } from '../src/worker/antispam.js';
 import {
   MEDIA_TOKEN_BUCKET_SECONDS,
@@ -37,6 +43,7 @@ import {
   buildVisitorCardText,
   checkRateLimit,
   completeTurnstileVerification,
+  completeWebAppVerification,
   ensureWebhookReactionSubscription,
   extractMusicTrackFromMessage,
   formatSafeReviewPreviewHtml,
@@ -55,21 +62,34 @@ import {
 import { getLeaderboard, getMemberTicket, performCheckin, resolveLevel } from '../src/worker/checkin.js';
 import {
   CHAT_RETENTION_DAYS_OPTIONS,
+  DEFAULT_BANNER,
+  DEFAULT_COMMENT,
   DEFAULT_CONFIG,
   DEFAULT_DOCK_STYLE,
+  DEFAULT_LANGUAGE,
   DEFAULT_MUSIC,
   DEFAULT_NAV_ORDER,
   DEFAULT_THEME_PRESET,
+  DEFAULT_WALLPAPER,
   DOCK_STYLE_IDS,
+  LANGUAGE_IDS,
   MAX_MUSIC_TRACKS,
   THEME_PRESET_IDS,
+  clampBannerAspectRatio,
+  loadBannerConfigFast,
   loadPanelConfig,
+  loadWallpaperConfigFast,
+  normalizeBanner,
   normalizeChatRetentionDays,
+  normalizeComment,
   normalizeDockStyle,
+  normalizeLanguage,
   normalizeMusic,
   normalizeMusicSourceUrl,
   normalizeNavOrder,
   normalizeThemePreset,
+  normalizeWallpaper,
+  normalizeWallpaperUrl,
   resolveSupergroupId,
   sanitizeAdminConfig,
   sanitizePublicConfig,
@@ -85,16 +105,35 @@ import {
   saveDmMessageMap,
 } from '../src/worker/inbox.js';
 import worker, { WEBHOOK_ALLOWED_UPDATES } from '../src/worker/index.js';
-import { apiRequest } from '../web/src/lib/api.js';
+import { apiRequest, formatTimeAgo } from '../web/src/lib/api.js';
 import {
+  bucketKomariPingRecords,
   fetchKomariStatus,
   fetchProbeStatus,
   getDemoKomariNodes,
+  normalizeKomariBilling,
   normalizeKomariLatencyMap,
   normalizeNodeMetrics,
 } from '../src/worker/komari.js';
-import { normalizeStickerObject, parseStickerPackName } from '../src/worker/telegram.js';
+import {
+  clearMusicFilePathCache,
+  clearWallpaperFilePathCache,
+  normalizeStickerObject,
+  parseStickerPackName,
+  resolveAudioMimeType,
+  resolveWallpaperMimeType,
+} from '../src/worker/telegram.js';
 import { renderTurnstileVerifyPage } from '../src/worker/turnstile.js';
+import {
+  CURVE_BOARD_H,
+  CURVE_BOARD_W,
+  CURVE_MAX_REFRESHES,
+  CURVE_MIN_SERVER_MS,
+  CURVE_TOLERANCE_PX,
+  generateCurveChallenge,
+  renderCurveVerifyPage,
+  validateCurveSubmission,
+} from '../src/worker/curveCaptcha.js';
 import { checkLatestRelease, compareSemver, syncForkWithUpstream } from '../src/worker/updater.js';
 import { APP_VERSION } from '../src/worker/version.js';
 import {
@@ -147,14 +186,29 @@ import {
   upsertVisitorProfile,
 } from '../src/worker/visitors.js';
 import {
+  computeDaylightTokens,
+  describeDaylightStage,
   getDockStyleMeta,
   getThemeChromeBg,
   getThemePresetMeta,
+  isDaylightDark,
+  normalizeDaylightPos,
+  settleDaylightPos,
 } from '../web/src/lib/themes.js';
 import {
   buildSourceLink as buildClientSourceLink,
+  formatSourceLabel,
   normalizeSourceParam as normalizeClientSourceParam,
 } from '../web/src/lib/telegram.js';
+import {
+  detectClientLanguage,
+  getLanguageOptionMeta,
+  localizeBadge,
+  localizeCheckinLogReason,
+  localizeDefaultField,
+  localizeLevelTitle,
+  resolveEffectiveLanguage,
+} from '../web/src/lib/language.js';
 import {
   MAX_SEARCH_QUERY_LEN,
   RETENTION_DELETE_BATCH_SIZE,
@@ -3329,6 +3383,7 @@ describe('Bot DM direct push inbox (dm-inbox)', () => {
   it('pushes visitor card on demand (10min / visitor switch), copies message verbatim, and records dmmap & archive', async () => {
     const kv = createMemoryKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123:DM_PUSH', ADMIN_IDS: '10001,10002' });
+    await savePanelConfig(env, { pmBot: { probation: { allowDomains: ['example.com'] } } });
     await kv.put('verified:20001', 'emoji:v1');
     await kv.put('verified:20002', 'emoji:v1');
 
@@ -6483,8 +6538,15 @@ describe('New visitor probation & pending message review (v1.10)', () => {
       await applyVisitorAction(env, '50001', 'trust');
       expect(await kv.get('probation:50001')).toBeNull();
 
-      // 5. Legacy visitor (verified before v1.10, no probation:{uid} key) forwards links untouched
+      // 5. Legacy visitor (verified & already chatted before v1.10, no probation:{uid} key) forwards links untouched
       await kv.put('verified:50004', 'emoji:v1');
+      await getStore(env).putVisitor('50004', {
+        userId: '50004',
+        first_name: 'LegacyUser',
+        msg_count: 5,
+        visitor_msg_count: 3,
+        admin_msg_count: 2,
+      });
       tg.calls.length = 0;
       await handleTelegramUpdate(
         {
@@ -6506,12 +6568,19 @@ describe('New visitor probation & pending message review (v1.10)', () => {
     }
   });
 
-  it('holds suspicious messages during probation without forwarding, sends silent alert, and decrements/clears on clean messages', async () => {
+  it('holds suspicious messages during probation silently by default, sends chat alert only when notifyInChat is enabled, and decrements/clears on clean messages', async () => {
     const kv = createTrackingKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123456:PROB_HOLD', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100888999' });
     const tg = mockTelegramProbation();
 
     try {
+      // Explicitly verify opt-in notifyInChat: true (with first-link direct hold disabled to test probation queue path)
+      await savePanelConfig(env, {
+        pmBot: {
+          probation: { notifyInChat: true },
+          smartFilter: { blockFirstLink: false, enabled: false },
+        },
+      });
       await kv.put('verified:51001', 'emoji:v1');
       await kv.put('probation:51001', JSON.stringify({ left: 2, until: Date.now() + 3600 * 1000 }));
 
@@ -6658,6 +6727,7 @@ describe('New visitor probation & pending message review (v1.10)', () => {
 
     try {
       // --- Case A: Approve via Telegram callback button ---
+      await savePanelConfig(env, { pmBot: { smartFilter: { blockFirstLink: false } } });
       await kv.put('verified:52001', 'emoji:v1');
       await kv.put('probation:52001', JSON.stringify({ left: 3, until: Date.now() + 3600 * 1000 }));
 
@@ -6873,9 +6943,10 @@ describe('New visitor probation & pending message review (v1.10)', () => {
     }
   });
 
-  it('sends silent DM review alert and handles rv:ban callback in Bot DM mode', async () => {
+  it('sends silent DM review alert when notifyInChat is enabled and handles rv:ban callback in Bot DM mode', async () => {
     const kv = createTrackingKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123456:PROB_DM', ADMIN_IDS: '10001' });
+    await savePanelConfig(env, { pmBot: { probation: { notifyInChat: true } } });
     await kv.put('verified:54001', 'emoji:v1');
     await kv.put('probation:54001', JSON.stringify({ left: 3, until: Date.now() + 3600 * 1000 }));
 
@@ -6966,9 +7037,14 @@ describe('Daily blocked spam counter & admin bootstrap status fields (v1.10)', (
     // Same UTC timestamp in UTC-5 is still 20250510 -> reads 20250510 bucket (2)
     expect(await getBlockedSpamToday(env, cfgUtcMinus5, afterMidnightUtc8)).toBe(2);
 
-    // 3-day expirationTtl attached to daily keys
-    expect(putMeta.get('stats:blocked:20250510')?.expirationTtl).toBe(BLOCKED_DAILY_TTL_SECONDS);
-    expect(putMeta.get('stats:blocked:20250511')?.expirationTtl).toBe(BLOCKED_DAILY_TTL_SECONDS);
+    // In KV mode: 3-day expirationTtl attached to daily keys; in D1 mode: zero KV writes!
+    if (env.DB) {
+      expect(putMeta.has('stats:blocked:20250510')).toBe(false);
+      expect(putMeta.has('stats:blocked:20250511')).toBe(false);
+    } else {
+      expect(putMeta.get('stats:blocked:20250510')?.expirationTtl).toBe(BLOCKED_DAILY_TTL_SECONDS);
+      expect(putMeta.get('stats:blocked:20250511')?.expirationTtl).toBe(BLOCKED_DAILY_TTL_SECONDS);
+    }
     expect(BLOCKED_DAILY_TTL_SECONDS).toBe(3 * 86400);
 
     // Bootstrap exposes blockedToday & pendingReviewCount to admins only
@@ -7052,8 +7128,11 @@ describe('Customizable navigation order (v1.10)', () => {
 describe('Blocked keyword presets & normalization matching (v1.10)', () => {
   it('defaults blockedKeywords to empty and contains only ad-specific phrases without generic single words', () => {
     expect(DEFAULT_CONFIG.pmBot.blockedKeywords).toBe('');
-    expect(KEYWORD_PRESET_GROUPS).toHaveLength(6);
-    expect(ALL_KEYWORD_PRESETS.length).toBe(27);
+    expect(KEYWORD_PRESET_GROUPS).toHaveLength(7);
+    expect(ALL_KEYWORD_PRESETS.length).toBe(34);
+    expect(ALL_KEYWORD_PRESETS).toContain('USDT');
+    expect(ALL_KEYWORD_PRESETS).toContain('购买广告');
+    expect(ALL_KEYWORD_PRESETS).toContain('退订广告');
     for (const riskySingleWord of ['代理', '推广', '投资', '兼职']) {
       expect(ALL_KEYWORD_PRESETS).not.toContain(riskySingleWord);
     }
@@ -7521,6 +7600,8 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
       .all();
     expect(tablesRes.results.map((r) => r.name)).toEqual([
+      'blocked_logs',
+      'blocked_users',
       'dm_map',
       'message_links',
       'messages',
@@ -7528,6 +7609,8 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
       'migrated_visitors',
       'music_tracks',
       'rate_limits',
+      'spam_holds',
+      'spam_samples',
       'topic_map',
       'visit_seen',
       'visitors',
@@ -9074,6 +9157,79 @@ describe('Theme presets & frosted glass dock style', () => {
     expect(getThemeChromeBg('dark', 'ocean')).toBe('#0f141a');
     expect(getThemeChromeBg('light', 'unknown')).toBe('#faf4f5');
 
+    // Stepless daylight dimming engine: smooth perceptual luminance across 0..1 (zero sudden dawn cliff!)
+    // across all 5 palettes with guaranteed WCAG contrast at every stop
+    expect(normalizeDaylightPos(1.5)).toBe(1);
+    expect(normalizeDaylightPos(-0.4)).toBe(0);
+    expect(normalizeDaylightPos('bad', 0.5)).toBe(0.5);
+    expect(settleDaylightPos(0.015)).toBe(0);
+    expect(settleDaylightPos(0.49)).toBe(0.5);
+    expect(settleDaylightPos(0.985)).toBe(1);
+    expect(settleDaylightPos(0.6)).toBe(0.6);
+    expect(settleDaylightPos(0.32)).toBe(0.32);
+
+    expect(describeDaylightStage(0).id).toBe('night');
+    expect(describeDaylightStage(0.25).id).toBe('starlit');
+    expect(describeDaylightStage(0.5).id).toBe('dusk');
+    expect(describeDaylightStage(0.65).id).toBe('dawn');
+    expect(describeDaylightStage(0.8).id).toBe('mist');
+    expect(describeDaylightStage(1).id).toBe('day');
+    expect(isDaylightDark(0.5)).toBe(true);
+    expect(isDaylightDark(0.6)).toBe(false);
+
+    const luminance = (hex) => {
+      const rgb = [1, 3, 5]
+        .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    };
+    const lightnessLstar = (hex) => {
+      const y = luminance(hex);
+      return y <= 0.008856 ? y * 903.3 : 116 * Math.cbrt(y) - 16;
+    };
+    const contrastRatio = (a, b) => {
+      const la = luminance(a);
+      const lb = luminance(b);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+
+    for (const preset of THEME_PRESET_IDS) {
+      const night = computeDaylightTokens(0, preset);
+      const dusk = computeDaylightTokens(0.5, preset);
+      const dawn = computeDaylightTokens(0.6, preset);
+      const mist = computeDaylightTokens(0.8, preset);
+      const day = computeDaylightTokens(1, preset);
+
+      expect(night.chromeBg).toBe(getThemeChromeBg('dark', preset));
+      expect(day.chromeBg).toBe(getThemeChromeBg('light', preset));
+      expect(getThemeChromeBg(0.5, preset)).toBe(dusk.chromeBg);
+      expect(dusk.chromeBg).not.toBe(night.chromeBg);
+      expect(dusk.chromeBg).not.toBe(day.chromeBg);
+      expect(dawn.chromeBg).not.toBe(dusk.chromeBg);
+      expect(mist.chromeBg).not.toBe(day.chromeBg);
+
+      // Verify zero brightness cliff across every 0.01 step (0.00 -> 1.00) and WCAG AA everywhere
+      let prevL = null;
+      for (let i = 0; i <= 100; i += 1) {
+        const p = i / 100;
+        const tok = computeDaylightTokens(p, preset);
+        const curL = lightnessLstar(tok.vars['--bg']);
+        if (prevL !== null) {
+          expect(Math.abs(curL - prevL)).toBeLessThan(3.0);
+        }
+        prevL = curL;
+        expect(contrastRatio(tok.vars['--text'], tok.vars['--bg'])).toBeGreaterThanOrEqual(4.4);
+        expect(contrastRatio(tok.vars['--text'], tok.vars['--bg-elevated'])).toBeGreaterThanOrEqual(4.3);
+      }
+
+      // Canonical stops remain high-contrast WCAG AAA (>= 7.0)
+      for (const p of [0, 0.5, 0.8, 1]) {
+        const tok = computeDaylightTokens(p, preset);
+        expect(contrastRatio(tok.vars['--text'], tok.vars['--bg'])).toBeGreaterThanOrEqual(7);
+        expect(contrastRatio(tok.vars['--text'], tok.vars['--bg-elevated'])).toBeGreaterThanOrEqual(6.5);
+      }
+    }
+
     const kv = createMemoryKV();
     const env = { TOPIC_MAP: kv };
 
@@ -9083,17 +9239,50 @@ describe('Theme presets & frosted glass dock style', () => {
       navOrder: DEFAULT_NAV_ORDER,
       themePreset: 'rose',
       dockStyle: 'solid',
+      language: 'auto',
+      petSpecies: 'off',
+      petWidget: 'auto',
+      petTabs: ['profile', 'sites'],
+      petGreeting: '',
+      wallpaper: DEFAULT_WALLPAPER,
+      banner: DEFAULT_BANNER,
+      comment: DEFAULT_COMMENT,
     });
 
-    // Legacy KV config without ui.themePreset / ui.dockStyle falls back cleanly to rose + solid
+    // Legacy KV config without ui.themePreset / ui.dockStyle / ui.language falls back cleanly to rose + solid + auto
     await kv.put('config:panel', JSON.stringify({ profile: { displayName: 'LegacyCard' } }));
     const legacyCfg = await loadPanelConfig(env);
     expect(legacyCfg.ui.themePreset).toBe('rose');
     expect(legacyCfg.ui.dockStyle).toBe('solid');
+    expect(legacyCfg.ui.language).toBe('auto');
     expect(sanitizePublicConfig(legacyCfg, env, false).ui).toEqual({
       navOrder: DEFAULT_NAV_ORDER,
       themePreset: 'rose',
       dockStyle: 'solid',
+      language: 'auto',
+      petSpecies: 'off',
+      petWidget: 'auto',
+      petTabs: ['profile', 'sites'],
+      petGreeting: '',
+      wallpaper: {
+        enabled: false,
+        src: '',
+        srcs: [],
+        scope: 'probe',
+        blur: 0,
+        veil: 0,
+        random: true,
+      },
+      banner: {
+        enabled: false,
+        src: '',
+        fx: 50,
+        fy: 30,
+        aspectRatio: 2.8,
+      },
+      comment: {
+        enabled: false,
+      },
     });
 
     // Saving valid preset + glass dock persists and survives reload; invalid inputs safely fall back
@@ -9576,6 +9765,8 @@ describe('Pre-release hygiene: unified command menus, dead config removal & stat
       'start',
       'panel',
       'set',
+      'settop',
+      'setbg',
       'add',
       'resetbadge',
       'cancel',
@@ -10726,4 +10917,2588 @@ describe('Zero-command music playlist (PR #28)', () => {
       }
     }
   );
+});
+
+describe('In-panel signed music streaming proxy & Pixel Pet UI config', () => {
+  it('normalizes and persists ui.petSpecies, petWidget, petTabs and petGreeting safely', async () => {
+    const kv = createMemoryKV();
+    const env = { TOPIC_MAP: kv, BOT_TOKEN: '123456:TEST_TOKEN', ADMIN_IDS: '99999' };
+
+    const defaults = await loadPanelConfig(env);
+    expect(defaults.ui.petSpecies).toBe('off');
+    expect(defaults.ui.petWidget).toBe('auto');
+    expect(defaults.ui.petTabs).toEqual(['profile', 'sites']);
+    expect(defaults.ui.petGreeting).toBe('');
+
+    const saved = await savePanelConfig(env, {
+      ui: {
+        petSpecies: 'shiba',
+        petWidget: 'player',
+        petTabs: ['profile', 'sites', 'probe', 'bogus_tab', 'sites'],
+        petGreeting: '   主人正在写代码   \n  欢迎留言   ',
+      },
+    });
+    expect(saved.ui.petSpecies).toBe('shiba');
+    expect(saved.ui.petWidget).toBe('player');
+    expect(saved.ui.petTabs).toEqual(['profile', 'sites', 'probe']);
+    expect(saved.ui.petGreeting).toBe('主人正在写代码 欢迎留言');
+
+    const pub = sanitizePublicConfig(saved, env, false, 'https://panel.test');
+    expect(pub.ui.petSpecies).toBe('shiba');
+    expect(pub.ui.petWidget).toBe('player');
+    expect(pub.ui.petTabs).toEqual(['profile', 'sites', 'probe']);
+    expect(pub.ui.petGreeting).toBe('主人正在写代码 欢迎留言');
+
+    // Invalid values fall back cleanly to defaults
+    const fallback = await savePanelConfig(env, {
+      ui: { petSpecies: 'dragon', petWidget: 'invalid', petTabs: [] },
+    });
+    expect(fallback.ui.petSpecies).toBe('off');
+    expect(fallback.ui.petWidget).toBe('auto');
+    expect(fallback.ui.petTabs).toEqual([]);
+  });
+
+  it.each(['kv', 'd1'])(
+    'mints signed streamUrl on bootstrap, forwards Range 206 with audio MIME, caches file_path, and rejects 403/404/413 [%s]',
+    async (storageMode) => {
+    clearMusicFilePathCache();
+    expect(resolveAudioMimeType('music/file_1.mp3', 'application/octet-stream')).toBe('audio/mpeg');
+    expect(resolveAudioMimeType('music/file_2.m4a', 'application/octet-stream')).toBe('audio/mp4');
+    expect(resolveAudioMimeType('music/file_3.flac', 'application/octet-stream')).toBe('audio/flac');
+
+    const kv = createMemoryKV();
+    const db = storageMode === 'd1' ? createD1Shim() : undefined;
+    const env = { TOPIC_MAP: kv, ...(db ? { DB: db } : {}), BOT_TOKEN: '123456:STREAM_SECRET', ADMIN_IDS: '99999' };
+
+    await savePanelConfig(env, {
+      music: {
+        enabled: true,
+        title: '最近在听',
+        tracks: [
+          {
+            id: 'trk_demo1',
+            fileId: 'AUDIO_FILE_ID_STREAM_1234567890',
+            fileUniqueId: 'UNIQ_STREAM_1',
+            title: '淡季',
+            performer: 'i.c',
+            duration: 179,
+            addedAt: Date.now(),
+          },
+          {
+            id: 'trk_huge1',
+            fileId: 'AUDIO_FILE_ID_HUGE_123456789012',
+            fileUniqueId: 'UNIQ_HUGE_1',
+            title: '无损大文件',
+            performer: 'FLAC',
+            duration: 320,
+            addedAt: Date.now() - 1000,
+          },
+        ],
+      },
+    });
+
+    const origFetch = globalThis.fetch;
+    let getFileCalls = 0;
+    let fileDownloadRanges = [];
+    let staleFirstAttempt = true;
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/getFile')) {
+        getFileCalls += 1;
+        const body = JSON.parse(init.body || '{}');
+        if (body.file_id === 'AUDIO_FILE_ID_HUGE_123456789012') {
+          return new Response(JSON.stringify({ ok: false, description: 'Bad Request: file is too big' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              file_id: body.file_id,
+              file_size: 4096,
+              file_path: getFileCalls > 1 ? 'music/refreshed.mp3' : 'music/demo.mp3',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('/file/bot123456:STREAM_SECRET/music/demo.mp3')) {
+        const range = init.headers?.Range || init.headers?.range || '';
+        fileDownloadRanges.push(range);
+        if (range === 'bytes=10-19' && staleFirstAttempt) {
+          staleFirstAttempt = false;
+          return new Response('Not Found', { status: 404 });
+        }
+        if (range === 'bytes=0-1') {
+          return new Response(new Uint8Array([0xff, 0xfb]), {
+            status: 206,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Range': 'bytes 0-1/4096',
+              'Content-Length': '2',
+            },
+          });
+        }
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '4' },
+        });
+      }
+      if (u.includes('/file/bot123456:STREAM_SECRET/music/refreshed.mp3')) {
+        const range = init.headers?.Range || init.headers?.range || '';
+        fileDownloadRanges.push(`refreshed:${range}`);
+        return new Response(new Uint8Array(10), {
+          status: 206,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Range': 'bytes 10-19/4096',
+            'Content-Length': '10',
+          },
+        });
+      }
+      return origFetch(url, init);
+    };
+
+    try {
+      // 1. Bootstrap returns signed streamUrl without leaking fileId or BOT_TOKEN
+      const bootRes = await worker.fetch(new Request('https://panel.test/api/bootstrap'), env);
+      expect(bootRes.status).toBe(200);
+      const bootJson = await bootRes.json();
+      const tracks = bootJson.config.music.tracks;
+      expect(tracks).toHaveLength(2);
+      expect(tracks[0].fileId).toBeUndefined();
+      expect(tracks[0].streamUrl).toMatch(/^\/api\/music\/stream\/trk_demo1\?exp=\d+&sig=[0-9a-f]+$/);
+      expect(JSON.stringify(tracks)).not.toContain('STREAM_SECRET');
+      expect(JSON.stringify(tracks)).not.toContain('AUDIO_FILE_ID');
+
+      // 2. Invalid/tampered signature -> 403
+      const badSigRes = await worker.fetch(
+        new Request('https://panel.test/api/music/stream/trk_demo1?exp=9999999999&sig=deadbeef'),
+        env
+      );
+      expect(badSigRes.status).toBe(403);
+
+      // 3. Valid Range: bytes=0-1 probe -> 206 Partial Content + normalized audio/mpeg
+      const probeRes = await worker.fetch(
+        new Request(`https://panel.test${tracks[0].streamUrl}`, {
+          headers: { Range: 'bytes=0-1' },
+        }),
+        env
+      );
+      expect(probeRes.status).toBe(206);
+      expect(probeRes.headers.get('Content-Type')).toBe('audio/mpeg');
+      expect(probeRes.headers.get('Accept-Ranges')).toBe('bytes');
+      expect(probeRes.headers.get('Content-Range')).toBe('bytes 0-1/4096');
+      expect(getFileCalls).toBe(1);
+
+      // 4. Second request uses cached file_path (no extra getFile call)
+      const secondRes = await worker.fetch(
+        new Request(`https://panel.test${tracks[0].streamUrl}`, { method: 'HEAD' }),
+        env
+      );
+      expect(secondRes.status).toBe(200);
+      expect(secondRes.headers.get('Content-Type')).toBe('audio/mpeg');
+      expect(getFileCalls).toBe(1);
+
+      // 5. Stale cached file_path returning 404 automatically retries getFile once and succeeds
+      const retryRes = await worker.fetch(
+        new Request(`https://panel.test${tracks[0].streamUrl}`, {
+          headers: { Range: 'bytes=10-19' },
+        }),
+        env
+      );
+      expect(retryRes.status).toBe(206);
+      expect(retryRes.headers.get('Content-Range')).toBe('bytes 10-19/4096');
+      expect(getFileCalls).toBe(2);
+
+      // 6. Oversized >20MB track returns 413 FILE_TOO_LARGE (both GET and HEAD probe)
+      const hugeHeadRes = await worker.fetch(
+        new Request(`https://panel.test${tracks[1].streamUrl}`, { method: 'HEAD' }),
+        env
+      );
+      expect(hugeHeadRes.status).toBe(413);
+      expect(hugeHeadRes.headers.get('X-Audio-Reason')).toBe('FILE_TOO_LARGE');
+
+      const hugeRes = await worker.fetch(
+        new Request(`https://panel.test${tracks[1].streamUrl}`),
+        env
+      );
+      expect(hugeRes.status).toBe(413);
+      const hugeJson = await hugeRes.json();
+      expect(hugeJson.code).toBe('FILE_TOO_LARGE');
+
+      // 7. Disabled playlist immediately rejects stream with 404
+      await savePanelConfig(env, { music: { enabled: false } });
+      const disabledRes = await worker.fetch(
+        new Request(`https://panel.test${tracks[0].streamUrl}`),
+        env
+      );
+      expect(disabledRes.status).toBe(404);
+    } finally {
+      globalThis.fetch = origFetch;
+      clearMusicFilePathCache();
+    }
+  });
+
+  it('computes per-badge progress metadata in getMemberTicket and persists community.showBadges toggle', async () => {
+    const kv = createMemoryKV();
+    const env = { TOPIC_MAP: kv, BOT_TOKEN: '123456:BADGE_TEST', ADMIN_IDS: '99999' };
+
+    const defaults = await loadPanelConfig(env);
+    expect(defaults.community.showBadges).toBe(true);
+    expect(sanitizePublicConfig(defaults, env, false).community.showBadges).toBe(true);
+
+    const hidden = await savePanelConfig(env, { community: { showBadges: false } });
+    expect(hidden.community.showBadges).toBe(false);
+    expect(sanitizePublicConfig(hidden, env, false).community.showBadges).toBe(false);
+
+    // Seed 1 check-in and verify progress fields on all 8 badges
+    const checkinRes = await performCheckin(
+      env,
+      { id: 77777, first_name: 'BadgeTester' },
+      defaults.community,
+      new Date('2026-11-28T06:00:00Z') // 14:00 UTC+8 (not early bird)
+    );
+    const badges = checkinRes.ticket.badges;
+    expect(badges).toHaveLength(8);
+    const first = badges.find((b) => b.id === 'first_checkin');
+    const s3 = badges.find((b) => b.id === 'streak_3');
+    const p500 = badges.find((b) => b.id === 'points_500');
+    const eb = badges.find((b) => b.id === 'early_bird');
+    expect(first).toMatchObject({ unlocked: true, current: 1, target: 1, progressPct: 100, progressText: '已点亮' });
+    expect(s3).toMatchObject({ unlocked: false, current: 1, target: 3, progressPct: 33, progressText: '1/3 天' });
+    expect(p500.target).toBe(500);
+    expect(p500.current).toBeGreaterThan(0);
+    expect(p500.progressText).toBe(`${p500.current}/500`);
+    expect(eb).toMatchObject({ unlocked: false, progressPct: 0, progressText: '05:00-08:30' });
+  });
+});
+
+describe('Self-hosted Broken-Curve Drag-to-Connect Verification (v2.3.0)', () => {
+  function buildHumanTrail(startX, startY, dropX, dropY, durationMs = 1100, steps = 12) {
+    const trail = [];
+    for (let i = 0; i <= steps; i += 1) {
+      const t = i / steps;
+      const arc = Math.sin(t * Math.PI) * 6;
+      const x = Math.round((startX + (dropX - startX) * t + arc * 0.4) * 10) / 10;
+      const y = Math.round((startY + (dropY - startY) * t - arc) * 10) / 10;
+      trail.push([x, y, Math.round(t * durationMs)]);
+    }
+    return trail;
+  }
+
+  it('generates valid indexed-color PNGs within CPU budget without leaking target coordinates', async () => {
+    await generateCurveChallenge(); // JIT warmup
+    const samples = [];
+    const t0 = performance.now();
+    for (let i = 0; i < 6; i += 1) {
+      samples.push(await generateCurveChallenge({ nowMs: 1700000000000 + i }));
+    }
+    const avgMs = (performance.now() - t0) / samples.length;
+    expect(avgMs).toBeLessThan(15);
+
+    for (const s of samples) {
+      expect(s.client.bgDataUrl.startsWith('data:image/png;base64,iVBORw0KGgo')).toBe(true);
+      expect(s.client.pieceDataUrl.startsWith('data:image/png;base64,iVBORw0KGgo')).toBe(true);
+      expect(s.client.boardW).toBe(CURVE_BOARD_W);
+      expect(s.client.boardH).toBe(CURVE_BOARD_H);
+      // Edge-gesture safe margins
+      expect(s.client.startX).toBeGreaterThanOrEqual(24);
+      expect(s.client.startX + s.client.pieceW).toBeLessThanOrEqual(CURVE_BOARD_W - 24);
+      // Secret target coordinates must never appear in client payload
+      expect(s.client).not.toHaveProperty('targetX');
+      expect(s.client).not.toHaveProperty('targetY');
+      expect(s.client).not.toHaveProperty('servedAt');
+    }
+
+    const htmlRes = renderCurveVerifyPage({
+      verifyId: 'vid_curve_1',
+      puzzle: samples[0].client,
+      attemptsLeft: 2,
+      refreshesLeft: CURVE_MAX_REFRESHES,
+      verifiedDays: 30,
+      escalated: true,
+    });
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+    expect(html).toContain('拖动补全缺口曲线');
+    expect(html).toContain('disableVerticalSwipes');
+    expect(html).not.toContain('targetX');
+    expect(html).not.toContain('targetY');
+  });
+
+  it('validates geometric accuracy, server elapsed time, and anti-teleport drag trajectory', async () => {
+    const servedAt = 1700000000000;
+    const { secret } = await generateCurveChallenge({ nowMs: servedAt });
+    const goodTrail = buildHumanTrail(secret.startX, secret.startY, secret.targetX + 5, secret.targetY - 4, 1200);
+
+    // Valid drop within tolerance after server wait
+    const okRes = validateCurveSubmission(
+      secret,
+      { dropX: secret.targetX + 5, dropY: secret.targetY - 4, durationMs: 1200, trail: goodTrail },
+      servedAt + CURVE_MIN_SERVER_MS + 400
+    );
+    expect(okRes.ok).toBe(true);
+
+    // Too fast according to server clock (even with forged durationMs!)
+    const fastRes = validateCurveSubmission(
+      secret,
+      { dropX: secret.targetX, dropY: secret.targetY, durationMs: 2000, trail: goodTrail },
+      servedAt + 200
+    );
+    expect(fastRes.ok).toBe(false);
+    expect(fastRes.code).toBe('too_fast');
+
+    // Off-target drop beyond tolerance
+    const missX = secret.targetX + CURVE_TOLERANCE_PX + 12;
+    const missTrail = buildHumanTrail(secret.startX, secret.startY, missX, secret.targetY, 1100);
+    const missRes = validateCurveSubmission(
+      secret,
+      { dropX: missX, dropY: secret.targetY, durationMs: 1100, trail: missTrail },
+      servedAt + 2000
+    );
+    expect(missRes.ok).toBe(false);
+    expect(missRes.code).toBe('missed');
+
+    // Single-step teleport bot payload rejected
+    const teleportTrail = [
+      [secret.startX, secret.startY, 0],
+      [secret.startX, secret.startY, 100],
+      [secret.startX, secret.startY, 200],
+      [secret.startX, secret.startY, 300],
+      [secret.targetX, secret.targetY, 500],
+    ];
+    const tpRes = validateCurveSubmission(
+      secret,
+      { dropX: secret.targetX, dropY: secret.targetY, durationMs: 500, trail: teleportTrail },
+      servedAt + 2000
+    );
+    expect(tpRes.ok).toBe(false);
+    expect(tpRes.code).toBe('teleport');
+  });
+
+  it('persists curve_drag mode, auto-escalates high-risk spam to curve_drag without Turnstile keys, and preserves escalation across /start', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      TOPIC_MAP: kv,
+      BOT_TOKEN: '123456:CURVE_ESC_BOT',
+      ADMIN_IDS: '10001',
+      SUPERGROUP_ID: '-100999',
+    };
+
+    // Persist curve_drag in Settings
+    const saved = await savePanelConfig(env, { pmBot: { verificationMode: 'curve_drag', enableCasCheck: false } });
+    expect(saved.pmBot.verificationMode).toBe('curve_drag');
+    expect(saved.pmBot.enableVerification).toBe(true);
+
+    // Switch back to emoji (default) with smartEscalation ON and NO Turnstile keys
+    await savePanelConfig(env, {
+      pmBot: { verificationMode: 'emoji', smartEscalation: true, enableCasCheck: false },
+    });
+
+    const tgCalls = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
+      const method = String(url).split('/').pop();
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      tgCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 900 + tgCalls.length } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    try {
+      // 1. Clean normal message still gets 0-latency emoji mode
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 1,
+            from: { id: 81001, first_name: 'CleanUser' },
+            chat: { id: 81001, type: 'private' },
+            text: '你好，想咨询一下项目',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const cleanId = await kv.get('user_challenge:81001');
+      const cleanState = JSON.parse(await kv.get(`chal:${cleanId}`));
+      expect(cleanState.mode).toBe('emoji');
+      expect(cleanState.escalated).toBe(false);
+
+      // 2. High-risk message (contains external link) auto-escalates to zero-key curve_drag
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 2,
+            from: { id: 81002, first_name: 'SpamBot' },
+            chat: { id: 81002, type: 'private' },
+            text: '快来看 https://promo.example.com 领取福利',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const riskId = await kv.get('user_challenge:81002');
+      const riskState = JSON.parse(await kv.get(`chal:${riskId}`));
+      expect(riskState.mode).toBe('curve_drag');
+      expect(riskState.escalated).toBe(true);
+      // Lazy generation: puzzle PNG is NOT generated inside the webhook
+      expect(riskState.curvePuzzle).toBeUndefined();
+
+      // 3. Re-sending /start must NOT downgrade an escalated curve_drag session back to emoji
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 3,
+            from: { id: 81002, first_name: 'SpamBot' },
+            chat: { id: 81002, type: 'private' },
+            text: '/start',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const refreshedId = await kv.get('user_challenge:81002');
+      const refreshedState = JSON.parse(await kv.get(`chal:${refreshedId}`));
+      expect(refreshedState.mode).toBe('curve_drag');
+      expect(refreshedState.escalated).toBe(true);
+
+      // 4. Turnstile selected without keys falls back cleanly to self-hosted curve_drag
+      await savePanelConfig(env, { pmBot: { verificationMode: 'turnstile', enableCasCheck: false } });
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 4,
+            from: { id: 81003, first_name: 'NoKeyFallback' },
+            chat: { id: 81003, type: 'private' },
+            text: 'hello',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const fbId = await kv.get('user_challenge:81003');
+      const fbState = JSON.parse(await kv.get(`chal:${fbId}`));
+      expect(fbState.mode).toBe('curve_drag');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it.each(['kv', 'd1'])(
+    'enforces initData binding, atomic single-use nonce, refresh caps, failure cooldown, and idempotent completion [%s]',
+    async (storageMode) => {
+      const kv = createMemoryKV();
+      const db = storageMode === 'd1' ? createD1Shim() : undefined;
+      const botToken = `123456:CURVE_${storageMode.toUpperCase()}`;
+      const env = {
+        TOPIC_MAP: kv,
+        ...(db ? { DB: db } : {}),
+        BOT_TOKEN: botToken,
+        ADMIN_IDS: '10001',
+      };
+      await savePanelConfig(env, {
+        pmBot: {
+          verificationMode: 'curve_drag',
+          maxVerifyFailures: 2,
+          cooldownMinutes: 10,
+          enableCasCheck: false,
+        },
+      });
+
+      const tgCalls = [];
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
+        const method = String(url).split('/').pop();
+        const body = opts?.body ? JSON.parse(opts.body) : {};
+        tgCalls.push({ method, body });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1200 + tgCalls.length } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      try {
+        // Trigger challenge for visitor 82001
+        await handleTelegramUpdate(
+          {
+            message: {
+              message_id: 50,
+              from: { id: 82001, first_name: 'CurveGuest' },
+              chat: { id: 82001, type: 'private' },
+              text: '你好，我想发一条私信',
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        const vid = await kv.get('user_challenge:82001');
+        expect(vid).toBeTruthy();
+
+        // 1. Open GET /verify?vid=... -> lazily creates dedicated `curve:<vid>` & renders HTML
+        const pageRes = await worker.fetch(new Request(`https://panel.test/verify?vid=${vid}`), env);
+        expect(pageRes.status).toBe(200);
+        const pageHtml = await pageRes.text();
+        expect(pageHtml).toContain('拖动补全缺口曲线');
+        expect(pageHtml).toContain('tgWebAppData');
+        expect(pageHtml).not.toContain('targetX');
+
+        const curve1 = JSON.parse(await kv.get(`curve:${vid}`));
+        expect(curve1.secret?.nonce).toBeTruthy();
+
+        const validInit = await signInitData(
+          { auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 82001, first_name: 'CurveGuest' }) },
+          botToken
+        );
+        const wrongUserInit = await signInitData(
+          { auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 99999, first_name: 'Attacker' }) },
+          botToken
+        );
+
+        // 2. Reject missing initData (401) and wrong user initData (403)
+        const noAuthRes = await worker.fetch(
+          new Request('https://panel.test/verify-submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ verifyId: vid, puzzleNonce: curve1.secret.nonce }),
+          }),
+          env
+        );
+        expect(noAuthRes.status).toBe(401);
+
+        const wrongUserRes = await worker.fetch(
+          new Request('https://panel.test/verify-submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': wrongUserInit },
+            body: JSON.stringify({ verifyId: vid, puzzleNonce: curve1.secret.nonce }),
+          }),
+          env
+        );
+        expect(wrongUserRes.status).toBe(403);
+
+        // 3. Refresh writes ONLY `curve:<vid>` (never clobbers `chal:<vid>`), rotates nonce & tracks count
+        const refRes = await worker.fetch(
+          new Request('https://panel.test/verify-refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': validInit },
+            body: JSON.stringify({ verifyId: vid }),
+          }),
+          env
+        );
+        expect(refRes.status).toBe(200);
+        const refData = await refRes.json();
+        expect(refData.ok).toBe(true);
+        expect(refData.puzzle.nonce).not.toBe(curve1.secret.nonce);
+        expect(refData.refreshesLeft).toBe(CURVE_MAX_REFRESHES - 1);
+
+        // 4. First missed attempt -> increments failures, rotates `curve:<vid>`, keeps session alive
+        const curveAfterRef = JSON.parse(await kv.get(`curve:${vid}`));
+        // Backdate servedAt so elapsed check passes
+        curveAfterRef.secret.servedAt = Date.now() - 2500;
+        await kv.put(`curve:${vid}`, JSON.stringify(curveAfterRef));
+
+        const badX = Math.max(10, (curveAfterRef.secret.targetX + 80) % 240);
+        const badTrail = buildHumanTrail(
+          curveAfterRef.secret.startX,
+          curveAfterRef.secret.startY,
+          badX,
+          curveAfterRef.secret.targetY,
+          950
+        );
+        const [missRes1, parallelReplayRes] = await Promise.all([
+          worker.fetch(
+            new Request('https://panel.test/verify-submit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': validInit },
+              body: JSON.stringify({
+                verifyId: vid,
+                puzzleNonce: curveAfterRef.secret.nonce,
+                dropX: badX,
+                dropY: curveAfterRef.secret.targetY,
+                durationMs: 950,
+                trail: badTrail,
+              }),
+            }),
+            env
+          ),
+          // Concurrent parallel guess using the EXACT same nonce must be rejected with 409
+          worker.fetch(
+            new Request('https://panel.test/verify-submit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': validInit },
+              body: JSON.stringify({
+                verifyId: vid,
+                puzzleNonce: curveAfterRef.secret.nonce,
+                dropX: badX,
+                dropY: curveAfterRef.secret.targetY,
+                durationMs: 950,
+                trail: badTrail,
+              }),
+            }),
+            env
+          ),
+        ]);
+        const statuses = [missRes1.status, parallelReplayRes.status].sort();
+        expect(statuses).toEqual([403, 409]);
+        const missJson = await (missRes1.status === 403 ? missRes1 : parallelReplayRes).json();
+        expect(missJson.locked).toBe(false);
+        expect(missJson.attemptsLeft).toBe(1);
+        expect(missJson.nextPuzzle?.nonce).toBeTruthy();
+
+        // 5. Solve on 2nd attempt -> marks verified & replays pending message ONCE
+        const stateBeforeWin = JSON.parse(await kv.get(`chal:${vid}`));
+        const curveBeforeWin = JSON.parse(await kv.get(`curve:${vid}`));
+        expect(stateBeforeWin.failures).toBe(1);
+        expect(curveBeforeWin.refreshCount).toBe(1);
+        curveBeforeWin.secret.servedAt = Date.now() - 2500;
+        await kv.put(`curve:${vid}`, JSON.stringify(curveBeforeWin));
+
+        const winTrail = buildHumanTrail(
+          curveBeforeWin.secret.startX,
+          curveBeforeWin.secret.startY,
+          curveBeforeWin.secret.targetX + 3,
+          curveBeforeWin.secret.targetY - 2,
+          1150
+        );
+        const winRes = await worker.fetch(
+          new Request('https://panel.test/verify-submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': validInit },
+            body: JSON.stringify({
+              verifyId: vid,
+              puzzleNonce: curveBeforeWin.secret.nonce,
+              dropX: curveBeforeWin.secret.targetX + 3,
+              dropY: curveBeforeWin.secret.targetY - 2,
+              durationMs: 1150,
+              trail: winTrail,
+            }),
+          }),
+          env
+        );
+        expect(winRes.status).toBe(200);
+        expect(await kv.get('verified:82001')).toBe('curve_drag:v1');
+        expect(await kv.get(`chal:${vid}`)).toBeNull();
+        expect(await kv.get(`curve:${vid}`)).toBeNull();
+
+        // 6. Test maxVerifyFailures lockout cooldown AND refreshCount carry-over across /start (82002)
+        await handleTelegramUpdate(
+          {
+            message: {
+              message_id: 60,
+              from: { id: 82002, first_name: 'FailGuest' },
+              chat: { id: 82002, type: 'private' },
+              text: 'test lock',
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        let vid2 = await kv.get('user_challenge:82002');
+        await worker.fetch(new Request(`https://panel.test/verify?vid=${vid2}`), env);
+        const init2 = await signInitData(
+          { auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 82002, first_name: 'FailGuest' }) },
+          botToken
+        );
+        // Burn 2 refreshes, then /start -> carried refreshCount must stay 2 (not reset to 0!)
+        for (let r = 0; r < 2; r += 1) {
+          const rf = await worker.fetch(
+            new Request('https://panel.test/verify-refresh', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': init2 },
+              body: JSON.stringify({ verifyId: vid2 }),
+            }),
+            env
+          );
+          expect(rf.status).toBe(200);
+        }
+        await handleTelegramUpdate(
+          {
+            message: {
+              message_id: 61,
+              from: { id: 82002, first_name: 'FailGuest' },
+              chat: { id: 82002, type: 'private' },
+              text: '/start',
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        vid2 = await kv.get('user_challenge:82002');
+        expect(JSON.parse(await kv.get(`chal:${vid2}`)).refreshCount).toBe(2);
+        await worker.fetch(new Request(`https://panel.test/verify?vid=${vid2}`), env);
+
+        let lastFailJson;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const cs = JSON.parse(await kv.get(`curve:${vid2}`));
+          cs.secret.servedAt = Date.now() - 2500;
+          await kv.put(`curve:${vid2}`, JSON.stringify(cs));
+          const wrongX = (cs.secret.targetX + 90) % 240;
+          const r = await worker.fetch(
+            new Request('https://panel.test/verify-submit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': init2 },
+              body: JSON.stringify({
+                verifyId: vid2,
+                puzzleNonce: cs.secret.nonce,
+                dropX: wrongX,
+                dropY: cs.secret.targetY,
+                durationMs: 900,
+                trail: buildHumanTrail(cs.secret.startX, cs.secret.startY, wrongX, cs.secret.targetY, 900),
+              }),
+            }),
+            env
+          );
+          expect(r.status).toBe(403);
+          lastFailJson = await r.json();
+        }
+        expect(lastFailJson.locked).toBe(true);
+        expect(await kv.get('verify_cool:82002')).toBe('1');
+        expect(await kv.get(`chal:${vid2}`)).toBeNull();
+        expect(await kv.get(`curve:${vid2}`)).toBeNull();
+
+        // 7. Reject Turnstile token submission when challenge mode is not 'turnstile'
+        await kv.put(
+          'chal:emoji_only',
+          JSON.stringify({ mode: 'emoji', userId: '82004', user: { id: 82004, first_name: 'E' }, pending: [] })
+        );
+        const init4 = await signInitData(
+          { auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 82004, first_name: 'E' }) },
+          botToken
+        );
+        const mismatchRes = await worker.fetch(
+          new Request('https://panel.test/verify-submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': init4 },
+            body: JSON.stringify({ verifyId: 'emoji_only', token: 'fake_turnstile_token' }),
+          }),
+          { ...env, TURNSTILE_SECRET: 'ts_sec' }
+        );
+        expect(mismatchRes.status).toBe(400);
+
+        // 8. Concurrent double completion on completeWebAppVerification replays pending messages at most ONCE
+        const chalDouble = {
+          mode: 'turnstile',
+          userId: '82003',
+          user: { id: 82003, first_name: 'DoubleSub' },
+          challengeChatId: 82003,
+          challengeMessageId: 777,
+          pending: [{ chatId: 82003, messageId: 77, preview: 'hi once', text: 'hi once' }],
+        };
+        await kv.put('chal:double_vid', JSON.stringify(chalDouble));
+        const beforeCalls = tgCalls.length;
+        const [d1, d2] = await Promise.all([
+          completeWebAppVerification(env, 'https://panel.test', 'double_vid', { method: 'turnstile' }),
+          completeWebAppVerification(env, 'https://panel.test', 'double_vid', { method: 'turnstile' }),
+        ]);
+        expect(d1.ok).toBe(true);
+        expect(d2.ok).toBe(true);
+        expect([d1.alreadyCompleted, d2.alreadyCompleted].filter(Boolean)).toHaveLength(1);
+        const ownerPushes = tgCalls
+          .slice(beforeCalls)
+          .filter((c) => c.method === 'copyMessage' && String(c.body.chat_id) === '10001');
+        expect(ownerPushes).toHaveLength(1);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+  );
+});
+
+describe('Security & stability hardening (v2.3.1)', () => {
+  it.each(['kv', 'd1'])(
+    'enforces atomic step lock on inline CAPTCHA to defeat concurrent 9-button blasts and double-tap replays [%s]',
+    async (mode) => {
+      const kv = createMemoryKV();
+      const db = mode === 'd1' ? createD1Shim() : undefined;
+      const env = {
+        TOPIC_MAP: kv,
+        ...(db ? { DB: db } : {}),
+        BOT_TOKEN: '123456:INLINE_ATOMIC',
+        ADMIN_IDS: '10001',
+      };
+      await savePanelConfig(env, {
+        pmBot: { verificationMode: 'emoji', maxVerifyFailures: 2, cooldownMinutes: 10 },
+      });
+
+      const tgCalls = [];
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const u = String(url);
+        const method = u.split('/').pop();
+        const body = init?.body ? JSON.parse(init.body) : {};
+        tgCalls.push({ method, body });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + tgCalls.length } }), {
+          status: 200,
+        });
+      });
+
+      try {
+        // 1. Seed step-0 emoji challenge with correctIndex = 7
+        await kv.put(
+          'chal:blast1',
+          JSON.stringify({
+            mode: 'emoji',
+            step: 0,
+            failures: 0,
+            correctIndex: 7,
+            userId: '93001',
+            user: { id: 93001, first_name: 'Blaster' },
+            pending: [{ chatId: 93001, messageId: 11, preview: 'spam', text: 'spam' }],
+          })
+        );
+
+        // Concurrent blast of wrong (0..6, 8) + correct (7) buttons at step 0: ONLY ONE tap wins step 0!
+        await Promise.all(
+          [0, 1, 2, 3, 4, 5, 6, 7, 8].map((idx) =>
+            handleTelegramUpdate(
+              {
+                callback_query: {
+                  id: `cq_${idx}`,
+                  from: { id: 93001, first_name: 'Blaster' },
+                  message: { message_id: 400, chat: { id: 93001, type: 'private' } },
+                  data: `v:blast1:${idx}`,
+                },
+              },
+              env,
+              'https://panel.test'
+            )
+          )
+        );
+
+        // Winner was idx=0 (wrong), so user is NOT verified and challenge advanced to step 1 with failures=1
+        expect(await kv.get('verified:93001')).toBeNull();
+        const afterStep0 = JSON.parse(await kv.get('chal:blast1'));
+        expect(afterStep0.step).toBe(1);
+        expect(afterStep0.failures).toBe(1);
+
+        // Replaying stale step-0 button (even if matching new correctIndex) is rejected cleanly
+        await handleTelegramUpdate(
+          {
+            callback_query: {
+              id: 'cq_stale',
+              from: { id: 93001, first_name: 'Blaster' },
+              message: { message_id: 400, chat: { id: 93001, type: 'private' } },
+              data: `v:blast1:${afterStep0.correctIndex}`,
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        expect(await kv.get('verified:93001')).toBeNull();
+
+        // Tapping current step-1 correct button twice concurrently verifies & replays pending message EXACTLY ONCE
+        const beforePushCount = tgCalls.length;
+        await Promise.all([
+          handleTelegramUpdate(
+            {
+              callback_query: {
+                id: 'cq_ok_1',
+                from: { id: 93001, first_name: 'Blaster' },
+                message: { message_id: 400, chat: { id: 93001, type: 'private' } },
+                data: `v:blast1:${afterStep0.correctIndex}:1`,
+              },
+            },
+            env,
+            'https://panel.test'
+          ),
+          handleTelegramUpdate(
+            {
+              callback_query: {
+                id: 'cq_ok_2',
+                from: { id: 93001, first_name: 'Blaster' },
+                message: { message_id: 400, chat: { id: 93001, type: 'private' } },
+                data: `v:blast1:${afterStep0.correctIndex}:1`,
+              },
+            },
+            env,
+            'https://panel.test'
+          ),
+        ]);
+        expect(await kv.get('verified:93001')).toBe('emoji:v1');
+        const pushes = tgCalls
+          .slice(beforePushCount)
+          .filter((c) => c.method === 'copyMessage' && String(c.body.chat_id) === '10001');
+        expect(pushes).toHaveLength(1);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+  );
+
+  it('prevents blocked-keyword spam floods from exhausting KV writes and stores D1 spam counters with 0 KV writes', async () => {
+    const makeCountedKV = () => {
+      const base = createMemoryKV();
+      const wrapped = {
+        putCount: 0,
+        get: (...args) => base.get(...args),
+        delete: (...args) => base.delete(...args),
+        list: (...args) => base.list(...args),
+        async put(...args) {
+          wrapped.putCount += 1;
+          return base.put(...args);
+        },
+      };
+      return wrapped;
+    };
+
+    // Part A: KV-only mode — 10 repeated blocked-keyword messages from same UID write KV only on the 1st hit
+    const kvOnly = makeCountedKV();
+    const envKv = {
+      TOPIC_MAP: kvOnly,
+      BOT_TOKEN: '123456:KW_FLOOD',
+      ADMIN_IDS: '10001',
+    };
+    await savePanelConfig(envKv, { pmBot: { blockedKeywords: '稳赚不赔, 免费领U' } });
+    kvOnly.putCount = 0;
+
+    for (let i = 0; i < 10; i += 1) {
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 10 + i,
+            from: { id: 94001, first_name: 'Flooder' },
+            chat: { id: 94001, type: 'private' },
+            text: '免费领U 稳赚不赔',
+          },
+        },
+        envKv,
+        'https://panel.test'
+      );
+    }
+    // 1st hit writes kw_spam_cool + 2 spam stat keys + stats:blocked_log = 4 KV puts; hits 2..10 do ZERO KV writes!
+    expect(kvOnly.putCount).toBe(4);
+    expect(await getBlockedSpamCount(envKv)).toBe(1);
+    const kvOverview = await getBlockedSpamOverview(envKv);
+    expect(kvOverview.uniqueUsers).toBe(1);
+    expect(kvOverview.logs).toHaveLength(1);
+    expect(kvOverview.logs[0].reason).toBe('keyword');
+    expect(kvOverview.logs[0].uid).toBe('94001');
+
+    // Part B: D1 mode — recordBlockedSpam writes 0 KV ops and preserves legacy KV baseline
+    const kvWithD1 = makeCountedKV();
+    await kvWithD1.put('stats:blocked_spam', '5');
+    const db = createD1Shim();
+    const envD1 = { TOPIC_MAP: kvWithD1, DB: db };
+    kvWithD1.putCount = 0;
+    const total1 = await recordBlockedSpam(envD1, { community: { timezoneOffsetHours: 8 } }, new Date('2026-11-29T08:00:00Z'));
+    const total2 = await recordBlockedSpam(envD1, { community: { timezoneOffsetHours: 8 } }, new Date('2026-11-29T08:00:00Z'));
+    expect(kvWithD1.putCount).toBe(0);
+    expect(total1).toBe(6);
+    expect(total2).toBe(7);
+    expect(await getBlockedSpamCount(envD1)).toBe(7);
+    expect(await getBlockedSpamToday(envD1, { community: { timezoneOffsetHours: 8 } }, new Date('2026-11-29T08:00:00Z'))).toBe(2);
+  });
+
+  it('restricts /api/sticker/:fileId and /api/avatar/:uid against unauthorized proxying and owner avatar leaks', async () => {
+    const kv = createMemoryKV();
+    const botToken = '998877:PROXY_SEC';
+    const env = { TOPIC_MAP: kv, BOT_TOKEN: botToken, ADMIN_IDS: '10001' };
+
+    await savePanelConfig(env, {
+      profile: {
+        avatarMode: 'bot',
+        emblem: {
+          type: 'tg_sticker',
+          fileId: 'ALLOWED_EMBLEM_FID',
+          format: 'webp',
+          savedStickers: [{ fileId: 'ALLOWED_SAVED_FID', thumbFileId: 'ALLOWED_THUMB_FID', format: 'webp' }],
+        },
+      },
+      pmBot: {
+        stickerChallenges: [
+          { id: 'sq1', fileId: 'ALLOWED_QUIZ_FID', question: 'Q', answer: 'A', wrong: ['B'] },
+        ],
+      },
+    });
+    await upsertVisitorProfile(env, { id: 77001, first_name: 'KnownVisitor' }, { incrementMsg: false });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const u = String(url);
+      if (u.includes('/getFile')) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: 'stickers/ok.webp' } }), { status: 200 });
+      }
+      if (u.includes('/getUserProfilePhotos')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { total_count: 1, photos: [[{ file_id: 'AV_FID' }]] } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/file/bot')) {
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/webp' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+
+    try {
+      // 1. Arbitrary private photo file_id is REJECTED on /api/sticker/:fileId
+      const badSticker = await worker.fetch(new Request('https://panel.test/api/sticker/PRIVATE_CHAT_PHOTO_FID'), env);
+      expect(badSticker.status).toBe(403);
+
+      // 2. Media token (without `sticker:` namespace) CANNOT be replayed on /api/sticker/:fileId
+      const photoTok = await signMediaToken('PRIVATE_CHAT_PHOTO_FID', botToken, 1800);
+      const wrongNs = await worker.fetch(
+        new Request(`https://panel.test/api/sticker/PRIVATE_CHAT_PHOTO_FID?exp=${photoTok.exp}&sig=${photoTok.sig}`),
+        env
+      );
+      expect(wrongNs.status).toBe(403);
+
+      // 3. Configured emblem / saved / thumb / quiz stickers ARE allowed
+      for (const fid of ['ALLOWED_EMBLEM_FID', 'ALLOWED_SAVED_FID', 'ALLOWED_THUMB_FID', 'ALLOWED_QUIZ_FID']) {
+        const res = await worker.fetch(new Request(`https://panel.test/api/sticker/${fid}`), env);
+        expect(res.status).toBe(200);
+      }
+
+      // 4. Signed `sticker:` admin preview token IS allowed for unsaved pack stickers
+      const stickerTok = await signMediaToken('sticker:UNSAVED_PACK_FID', botToken, 3600);
+      const previewRes = await worker.fetch(
+        new Request(`https://panel.test/api/sticker/UNSAVED_PACK_FID?exp=${stickerTok.exp}&sig=${stickerTok.sig}`),
+        env
+      );
+      expect(previewRes.status).toBe(200);
+
+      // 5. /api/avatar/:uid blocks arbitrary unknown UID AND blocks owner real UID when avatarMode === 'bot'
+      expect((await worker.fetch(new Request('https://panel.test/api/avatar/88888888'), env)).status).toBe(404);
+      expect((await worker.fetch(new Request('https://panel.test/api/avatar/10001'), env)).status).toBe(404);
+
+      // 6. Known visitor UID & Bot UID are allowed
+      expect((await worker.fetch(new Request('https://panel.test/api/avatar/77001'), env)).status).toBe(200);
+      expect((await worker.fetch(new Request('https://panel.test/api/avatar/998877'), env)).status).toBe(200);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('ignores implicit forum_topic_created reply_to_message on unquoted /del and honors cached config.botUsername for group @mentions', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      TOPIC_MAP: kv,
+      BOT_TOKEN: '123456:TOPIC_DEL',
+      ADMIN_IDS: '10001',
+      SUPERGROUP_ID: '-100555666',
+      // Deliberately omit env.BOT_USERNAME to test cached config.botUsername fallback
+    };
+    await savePanelConfig(env, {
+      botUsername: 'my_rose_bot',
+      community: { enableCheckin: true },
+    });
+    await kv.put('thread:77', '95001');
+    await kv.put('verified:95001', 'emoji:v1');
+    await upsertVisitorProfile(env, { id: 95001, first_name: 'Bob' }, { threadId: 77, incrementMsg: false });
+
+    const tgCalls = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const method = String(url).split('/').pop();
+      const body = init?.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), { status: 200 });
+    });
+
+    try {
+      // Admin sends a reply in topic 77 -> forwarded to visitor PM as message 901
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 201,
+            message_thread_id: 77,
+            from: { id: 10001, first_name: 'Owner' },
+            chat: { id: -100555666, type: 'supergroup' },
+            text: '你好 Bob',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+
+      // Admin sends UNQUOTED `/del` in topic 77 — Telegram implicitly attaches reply_to_message pointing to topic root (77)
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 202,
+            message_thread_id: 77,
+            reply_to_message: { message_id: 77, forum_topic_created: { name: 'Bob' } },
+            from: { id: 10001, first_name: 'Owner' },
+            chat: { id: -100555666, type: 'supergroup' },
+            text: '/del',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const deletedVisitorMsg = tgCalls.find(
+        (c) => c.method === 'deleteMessage' && String(c.body.chat_id) === '95001' && c.body.message_id === 901
+      );
+      expect(deletedVisitorMsg).toBeTruthy();
+
+      // Group command addressed to @other_bot MUST be ignored using cached config.botUsername even without env.BOT_USERNAME
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 301,
+            from: { id: 95002, first_name: 'Member' },
+            chat: { id: -100999888, type: 'supergroup' },
+            text: '/rank@other_bot',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls).toHaveLength(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('Bilingual Panel Language (zh / en / auto)', () => {
+  it('normalizes language preferences and persists ui.language across config & 0ms splash HTML', async () => {
+    expect(DEFAULT_LANGUAGE).toBe('auto');
+    expect(LANGUAGE_IDS).toEqual(['auto', 'zh', 'en']);
+    expect(normalizeLanguage('zh-CN')).toBe('zh');
+    expect(normalizeLanguage('zh-TW')).toBe('zh');
+    expect(normalizeLanguage('en-US')).toBe('en');
+    expect(normalizeLanguage('en-GB')).toBe('en');
+    expect(normalizeLanguage('auto')).toBe('auto');
+    expect(normalizeLanguage('fr')).toBe('auto');
+    expect(normalizeLanguage('<script>')).toBe('auto');
+    expect(getLanguageOptionMeta('en').shortEn).toBe('EN');
+
+    const kv = createMemoryKV();
+    const env = {
+      TOPIC_MAP: kv,
+      ASSETS: {
+        async fetch() {
+          return new Response(
+            '<!DOCTYPE html><html><head><meta name="theme-color" content="#FAF4F5" /><title>RosePanel</title></head><body></body></html>',
+            { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+          );
+        },
+      },
+    };
+
+    await savePanelConfig(env, { ui: { language: 'en' } });
+    const saved = await loadPanelConfig(env);
+    expect(saved.ui.language).toBe('en');
+    expect(sanitizePublicConfig(saved, env, false).ui.language).toBe('en');
+
+    const res = await worker.fetch(new Request('https://panel.test/'), env);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('"language":"en"');
+
+    // Invalid language values safely sanitize back to 'auto'
+    await savePanelConfig(env, { ui: { language: 'invalid-lang' } });
+    const reset = await loadPanelConfig(env);
+    expect(reset.ui.language).toBe('auto');
+  });
+
+  it('detects client locale and respects preview > localOverride > configLanguage priority', () => {
+    expect(detectClientLanguage('zh-hans', ['en-US'])).toBe('zh');
+    expect(detectClientLanguage('en', ['zh-CN'])).toBe('en');
+    expect(detectClientLanguage('ja', ['zh-CN'])).toBe('en');
+    expect(detectClientLanguage('', ['zh-CN', 'en-US'])).toBe('zh');
+    expect(detectClientLanguage('', ['en-GB'])).toBe('en');
+    expect(detectClientLanguage('', [])).toBe('zh');
+
+    // Preview takes highest precedence (even over localOverride)
+    expect(
+      resolveEffectiveLanguage({
+        configLanguage: 'zh',
+        localOverride: 'zh',
+        previewLanguage: 'en',
+        tgLanguageCode: 'zh-hans',
+      })
+    ).toBe('en');
+    expect(
+      resolveEffectiveLanguage({
+        configLanguage: 'zh',
+        localOverride: 'zh',
+        previewLanguage: 'auto',
+        tgLanguageCode: 'en',
+      })
+    ).toBe('en');
+
+    // Local visitor override beats server config
+    expect(
+      resolveEffectiveLanguage({
+        configLanguage: 'zh',
+        localOverride: 'en',
+        tgLanguageCode: 'zh-hans',
+      })
+    ).toBe('en');
+
+    // Server forced config beats client locale when no local override
+    expect(
+      resolveEffectiveLanguage({
+        configLanguage: 'en',
+        tgLanguageCode: 'zh-hans',
+      })
+    ).toBe('en');
+
+    // Auto follows client locale
+    expect(
+      resolveEffectiveLanguage({
+        configLanguage: 'auto',
+        tgLanguageCode: 'en-US',
+      })
+    ).toBe('en');
+    expect(
+      resolveEffectiveLanguage({
+        configLanguage: 'auto',
+        tgLanguageCode: 'zh-hans',
+      })
+    ).toBe('zh');
+  });
+
+  it('localizes unmodified built-in defaults to English while preserving custom owner text', () => {
+    expect(localizeDefaultField('statusText', '在线营业中', 'en')).toBe('Online & Available');
+    expect(localizeDefaultField('statusText', '在线营业中', 'zh')).toBe('在线营业中');
+    expect(localizeDefaultField('statusText', '我的自定义状态', 'en')).toBe('我的自定义状态');
+    expect(localizeDefaultField('noteTitle', '来信礼仪', 'en')).toBe('Contact Etiquette');
+    expect(localizeDefaultField('musicTitle', '最近在听', 'en')).toBe('Recently Played');
+    expect(localizeDefaultField('currencyName', '积分', 'en')).toBe('Points');
+
+    expect(localizeLevelTitle({ level: 2, title: '漫游旅人' }, 'en')).toBe('Wanderer');
+    expect(
+      localizeBadge({ id: 'first_checkin', name: '初遇之印', desc: '完成首次每日签到', progressText: '已点亮' }, 'en')
+    ).toEqual({
+      id: 'first_checkin',
+      name: 'First Mark',
+      desc: 'Complete your first daily check-in',
+      progressText: 'Unlocked',
+    });
+    expect(localizeCheckinLogReason('每日签到', 'en')).toBe('Daily check-in');
+    expect(localizeCheckinLogReason('每日签到（连签 7 天奖励）', 'en')).toBe('Daily check-in (7-day streak bonus)');
+    expect(describeDaylightStage(0.95, 'en').short).toBe('Day');
+    expect(describeDaylightStage(0.05, 'en').short).toBe('Night');
+    expect(formatSourceLabel('src_poster', 'en')).toBe('Share Poster');
+  });
+});
+
+describe('Per-owner unique blocked user count & recent 20 blocked logs', () => {
+  for (const mode of ['kv', 'd1']) {
+    it(`tracks deduplicated unique users, throttles same-(uid,reason) floods, caps at 20 logs, sanitizes attacker input, and purges on full clear [${mode}]`, async () => {
+      const kv = createMemoryKV();
+      const db = mode === 'd1' ? createD1Shim() : undefined;
+      const env = { TOPIC_MAP: kv, ...(db ? { DB: db } : {}), BOT_TOKEN: '123456:BLK', ADMIN_IDS: '10001' };
+      const cfg = DEFAULT_CONFIG;
+      const baseMs = Date.parse('2026-11-29T10:00:00Z');
+
+      // Sanitization strips control chars, bidi overrides, zero-width chars, and truncates to <= 80 chars
+      const dirty = `Hi\u202E\u200B\u0007${'x'.repeat(120)}`;
+      const cleaned = sanitizeBlockedLogText(dirty, 80);
+      expect(cleaned.length).toBeLessThanOrEqual(80);
+      expect(/[\u202E\u200B\u0007]/.test(cleaned)).toBe(false);
+
+      // Edit-guard flood from same UID within 60s increments total/today counters on every hit
+      // while writing only ONE log row and counting only ONE unique user
+      await recordBlockedSpam(env, cfg, new Date(baseMs), {
+        reason: 'edit_guard',
+        user: { id: 70001, first_name: 'Spam\u202EBot', username: '@spammer1' },
+        detail: 'link',
+        preview: 'https://evil.example/claim-free-usdt',
+      });
+      await recordBlockedSpam(env, cfg, new Date(baseMs + 5000), {
+        reason: 'edit_guard',
+        user: { id: 70001, first_name: 'SpamBot', username: 'spammer1' },
+        detail: 'link',
+        preview: 'https://evil.example/second-edit',
+      });
+      // Different reason from same UID still logs a row without incrementing uniqueUsers
+      await recordBlockedSpam(env, cfg, new Date(baseMs + 10000), {
+        reason: 'cas',
+        user: { id: 70001, first_name: 'SpamBot', username: 'spammer1' },
+        preview: '/start',
+      });
+
+      const mid = await getBlockedSpamOverview(env, cfg, new Date(baseMs + 15000));
+      expect(mid.total).toBe(3);
+      expect(mid.today).toBe(3);
+      expect(mid.uniqueUsers).toBe(1);
+      expect(mid.logs).toHaveLength(2);
+      expect(mid.logs[0].reason).toBe('cas');
+      expect(mid.logs[1].reason).toBe('edit_guard');
+      expect(mid.logs[1].username).toBe('spammer1');
+      expect(/[\u202E]/.test(mid.logs[1].name)).toBe(false);
+
+      // Same-ms ties + >20 logs prune deterministically to latest 20
+      const tieMs = baseMs + 120_000;
+      for (let i = 1; i <= 24; i += 1) {
+        await recordBlockedSpam(env, cfg, new Date(tieMs), {
+          reason: 'keyword',
+          uid: String(71000 + i),
+          name: `Bot ${i}`,
+          detail: 'ad',
+          preview: `promo #${i}`,
+        });
+      }
+
+      const full = await getBlockedSpamOverview(env, cfg, new Date(tieMs));
+      expect(full.uniqueUsers).toBe(25);
+      expect(full.logs).toHaveLength(MAX_BLOCKED_LOGS);
+      // Most recent entry is retained at head after tie-break prune
+      expect(full.logs[0].uid).toBe('71024');
+
+      // Full purge removes that UID's blocked_logs entries (name/preview) while preserving lifetime uniqueUsers
+      await purgeBlockedUserRecords(env, '71024');
+      const afterPurge = await getBlockedSpamOverview(env, cfg, new Date(tieMs));
+      expect(afterPurge.logs.some((l) => l.uid === '71024')).toBe(false);
+      expect(afterPurge.uniqueUsers).toBe(25);
+
+      // formatTimeAgo handles numeric epoch ms timestamps cleanly (prevents "Unknown" on blocked-log rows)
+      expect(formatTimeAgo(Date.now() - 120_000, 'zh')).toBe('2 分钟前');
+      expect(formatTimeAgo(Date.now() - 120_000, 'en')).toBe('2m ago');
+    });
+  }
+
+  it('idempotently merges legacy KV blocked logs into D1 without double-counting even after transient D1 fallback', async () => {
+    const kv = createMemoryKV();
+    const envKvOnly = { TOPIC_MAP: kv };
+    const t0 = Date.parse('2026-11-29T08:00:00Z');
+    await recordBlockedSpam(envKvOnly, DEFAULT_CONFIG, new Date(t0), {
+      reason: 'cas',
+      uid: '80001',
+      name: 'Legacy Spammer',
+      preview: 'old ad',
+    });
+    await recordBlockedSpam(envKvOnly, DEFAULT_CONFIG, new Date(t0 + 1000), {
+      reason: 'keyword',
+      uid: '80002',
+      name: 'Legacy Two',
+      preview: 'old kw',
+    });
+
+    // Upgrade to D1 on the same KV
+    const db = createD1Shim();
+    const envD1 = { TOPIC_MAP: kv, DB: db };
+    // Repeat block of 80001 + brand new 80003 in D1
+    await recordBlockedSpam(envD1, DEFAULT_CONFIG, new Date(t0 + 120_000), {
+      reason: 'keyword',
+      uid: '80001',
+      name: 'Legacy Spammer',
+      preview: 'repeat in d1',
+    });
+    await recordBlockedSpam(envD1, DEFAULT_CONFIG, new Date(t0 + 121_000), {
+      reason: 'honeypot',
+      uid: '80003',
+      name: 'D1 New',
+      preview: 'trap',
+    });
+
+    // Repeated reads must remain idempotent and deduplicate 80001 across KV & D1 (3 unique, not 4!)
+    const ov1 = await getBlockedSpamOverview(envD1, DEFAULT_CONFIG, new Date(t0 + 125_000));
+    const ov2 = await getBlockedSpamOverview(envD1, DEFAULT_CONFIG, new Date(t0 + 125_000));
+    expect(ov1.uniqueUsers).toBe(3);
+    expect(ov2.uniqueUsers).toBe(3);
+    expect(ov1.total).toBe(4);
+    expect(ov1.logs.map((l) => l.uid)).toEqual(['80003', '80001', '80002', '80001']);
+
+    // Simulate a later transient D1 fallback writing a new entry into KV
+    await recordBlockedSpam(envKvOnly, DEFAULT_CONFIG, new Date(t0 + 200_000), {
+      reason: 'verify_fail',
+      uid: '80004',
+      name: 'Fallback User',
+      preview: 'fallback',
+    });
+    const ov3 = await getBlockedSpamOverview(envD1, DEFAULT_CONFIG, new Date(t0 + 205_000));
+    expect(ov3.uniqueUsers).toBe(4);
+    expect(ov3.logs[0].uid).toBe('80004');
+    expect((await getBlockedUniqueCount(envD1)).uniqueUsers).toBe(4);
+  });
+
+  it('enforces admin-only auth on /api/admin/blocked-logs and omits blockedUniqueUsers from guest /api/bootstrap', async () => {
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = { TOPIC_MAP: kv, DB: db, BOT_TOKEN: '123456:TEST_BLK', ADMIN_IDS: '10001', DEV_PREVIEW: 'true' };
+
+    await upsertVisitorProfile(env, { id: 81001, first_name: 'KnownSpammer', username: 'knownsp' });
+    await kv.put('banned:81001', '1');
+    await recordBlockedSpam(env, DEFAULT_CONFIG, {
+      reason: 'cas',
+      uid: '81001',
+      preview: 'cas hit',
+    });
+    await recordBlockedSpam(env, DEFAULT_CONFIG, {
+      reason: 'keyword',
+      uid: '81002',
+      name: 'NoProfileUser',
+      detail: 'free-u',
+      preview: 'free-u promo',
+    });
+
+    // Guest is blocked from /api/admin/blocked-logs and never sees blockedUniqueUsers in /api/bootstrap
+    const guestLogsRes = await worker.fetch(
+      new Request('http://localhost:8787/api/admin/blocked-logs', { headers: { 'X-Dev-Role': 'visitor' } }),
+      env
+    );
+    expect(guestLogsRes.status).toBe(403);
+
+    const guestBootRes = await worker.fetch(
+      new Request('http://localhost:8787/api/bootstrap', { headers: { 'X-Dev-Role': 'visitor' } }),
+      env
+    );
+    const guestBoot = await guestBootRes.json();
+    expect(guestBoot.blockedUniqueUsers).toBeUndefined();
+
+    // Admin gets enriched logs with hasProfile, banned, and fallback name lookup
+    const adminLogsRes = await worker.fetch(
+      new Request('http://localhost:8787/api/admin/blocked-logs', { headers: { 'X-Dev-Role': 'admin' } }),
+      env
+    );
+    expect(adminLogsRes.status).toBe(200);
+    const adminLogs = await adminLogsRes.json();
+    expect(adminLogs.ok).toBe(true);
+    expect(adminLogs.uniqueUsers).toBe(2);
+    expect(adminLogs.logs).toHaveLength(2);
+    const row1 = adminLogs.logs.find((l) => l.uid === '81001');
+    const row2 = adminLogs.logs.find((l) => l.uid === '81002');
+    expect(row1.hasProfile).toBe(true);
+    expect(row1.banned).toBe(true);
+    expect(row1.name).toBe('KnownSpammer');
+    expect(row2.hasProfile).toBe(false);
+    expect(row2.banned).toBe(false);
+
+    const adminBootRes = await worker.fetch(
+      new Request('http://localhost:8787/api/bootstrap', { headers: { 'X-Dev-Role': 'admin' } }),
+      env
+    );
+    const adminBoot = await adminBootRes.json();
+    expect(adminBoot.blockedUniqueUsers).toBe(2);
+  });
+});
+
+describe('Probe billing (Komari-only) & 12-slot ping latency heatmap', () => {
+  it('normalizes Komari billing edge cases cleanly and never attaches billing to non-Komari generic JSON probes', () => {
+    const nowMs = Date.parse('2026-11-29T12:00:00Z');
+    expect(
+      normalizeKomariBilling(
+        { price: -1, billing_cycle: 30, currency: '$', expired_at: '2226-09-05T00:00:00Z', auto_renewal: true },
+        nowMs
+      )
+    ).toEqual({
+      isFree: true,
+      price: null,
+      currency: '$',
+      billingCycle: 30,
+      expiredAt: null,
+      isLongTerm: true,
+      autoRenewal: true,
+    });
+
+    // price=0 with real expiry keeps expiredAt without pretending to be free
+    const zeroPriceWithExp = normalizeKomariBilling(
+      { price: 0, billing_cycle: 30, currency: '¥', expired_at: '2026-12-20T00:00:00Z' },
+      nowMs
+    );
+    expect(zeroPriceWithExp.isFree).toBe(false);
+    expect(zeroPriceWithExp.price).toBeNull();
+    expect(zeroPriceWithExp.expiredAt).toBe('2026-12-20T00:00:00.000Z');
+
+    // Go zero-time and unset price returns null
+    expect(
+      normalizeKomariBilling({ price: 0, billing_cycle: 0, expired_at: '0001-01-01T00:00:00Z' }, nowMs)
+    ).toBeNull();
+
+    // Paid node truncates long currency text and keeps exact 2-decimal price
+    const paid = normalizeKomariBilling(
+      { price: 12.345, billing_cycle: 365, currency: 'USDTEXTRA', expired_at: '2027-05-01T00:00:00Z' },
+      nowMs
+    );
+    expect(paid.price).toBe(12.35);
+    expect(paid.currency).toBe('USDT');
+    expect(paid.billingCycle).toBe(365);
+
+    // Shared normalizeNodeMetrics must never invent billing
+    const shared = normalizeNodeMetrics({ uuid: 'x', name: 'Generic', price: 99 });
+    expect(shared.billing).toBeUndefined();
+  });
+
+  it('buckets ping records onto aligned 5-min slots, separating 100% outage [null, 100] from empty null slots', () => {
+    // 12:02:30Z -> aligned endBoundary = 12:05:00Z, slotStart = 11:05:00Z (12 x 5m slots)
+    const nowMs = Date.parse('2026-11-29T12:02:30Z');
+    const res = bucketKomariPingRecords(
+      [
+        // Slot 0 (11:05-11:10): two healthy samples -> avg 50, loss 0
+        { task_id: 8, time: '2026-11-29T11:06:00Z', value: 40 },
+        { task_id: 8, time: '2026-11-29T11:08:00Z', value: 60 },
+        // Slot 1 (11:10-11:15): no samples -> null
+        // Slot 2 (11:15-11:20): 100% loss (-1) -> [null, 100] (NEVER null!)
+        { task_id: 8, time: '2026-11-29T11:16:00Z', value: -1 },
+        { task_id: 8, time: '2026-11-29T11:18:00Z', value: -1 },
+        // Slot 3 (11:20-11:25): 1 ok (120) + 1 fail (-1) -> [120, 50]
+        { task_id: 8, time: '2026-11-29T11:21:00Z', value: 120 },
+        { task_id: 8, time: '2026-11-29T11:22:00Z', value: -1 },
+        // Clock-ahead sample (+1 min past endBoundary) clamps into newest slot 11
+        { task_id: 8, time: '2026-11-29T12:06:00Z', value: 88 },
+      ],
+      { nowMs }
+    );
+
+    expect(res.slotMs).toBe(300_000);
+    expect(res.slotStart).toBe(Date.parse('2026-11-29T11:05:00Z'));
+    const slots = res.byTask['8'];
+    expect(slots).toHaveLength(12);
+    expect(slots[0]).toEqual([50, 0]);
+    expect(slots[1]).toBeNull();
+    expect(slots[2]).toEqual([null, 100]);
+    expect(slots[3]).toEqual([120, 50]);
+    expect(slots[11]).toEqual([88, 0]);
+
+    // Ascending arrays exceeding 2500 records keep the newest tail instead of dropping latest slots
+    const bigAsc = [];
+    for (let i = 0; i < 2500; i += 1) {
+      bigAsc.push({
+        task_id: 9,
+        time: new Date(Date.parse('2026-11-29T11:06:00Z') + i * 1200).toISOString(),
+        value: 30,
+      });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      bigAsc.push({
+        task_id: 9,
+        time: new Date(Date.parse('2026-11-29T12:01:00Z') + i * 1000).toISOString(),
+        value: 99,
+      });
+    }
+    const bigRes = bucketKomariPingRecords(bigAsc, { nowMs });
+    expect(bigRes.byTask['9'][11]).toEqual([99, 0]);
+  });
+
+  it('keeps 15-second Komari rpc2 probe cache working when no ping tasks exist', async () => {
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    globalThis.fetch = vi.fn(async (_url, opts) => {
+      fetchCount += 1;
+      const body = JSON.parse(opts?.body || '{}');
+      if (body.method === 'common:getNodes') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { n1: { name: 'Plain Node' } } }), {
+          status: 200,
+        });
+      }
+      if (body.method === 'common:getNodesLatestStatus') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 2, result: { n1: { online: true, cpu: 10, uptime: 100 } } }),
+          { status: 200 }
+        );
+      }
+      if (body.method === 'public:getPingMetricStats') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stats: [] } }), { status: 200 });
+      }
+      if (body.method === 'public:getPublicPingTasks') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const kv = createMemoryKV();
+      const env = { TOPIC_MAP: kv };
+      const probeCfg = { ...DEFAULT_CONFIG.probe, url: 'https://komari-noping.example.com' };
+
+      const first = await fetchProbeStatus(env, probeCfg);
+      expect(first.cached).toBeUndefined();
+      expect(first.nodes).toHaveLength(1);
+      const callsAfterFirst = fetchCount;
+
+      const second = await fetchProbeStatus(env, probeCfg);
+      expect(second.cached).toBe(true);
+      expect(fetchCount).toBe(callsAfterFirst);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('reuses 5-min heatmap slots across 15s metric refreshes, skips slots when includeSlots:false, and isolates billing/hidden nodes between admin and public cache reads in both orderings', async () => {
+    const origFetch = globalThis.fetch;
+    let getRecordsCalls = 0;
+
+    globalThis.fetch = vi.fn(async (_url, opts) => {
+      const body = JSON.parse(opts?.body || '{}');
+      if (body.method === 'common:getNodes') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              'n-pub': {
+                name: 'Tokyo Public',
+                region: '🇯🇵',
+                price: 10,
+                billing_cycle: 30,
+                currency: '$',
+                expired_at: '2026-12-15T00:00:00Z',
+                auto_renewal: true,
+              },
+              'n-hid': {
+                name: 'Secret Node',
+                region: '🇸🇬',
+                hidden: true,
+                price: 50,
+                billing_cycle: 30,
+                currency: '$',
+                expired_at: '2026-12-20T00:00:00Z',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (body.method === 'common:getNodesLatestStatus') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              'n-pub': { online: true, cpu: 12, ram: 100, ram_total: 1000, uptime: 3600 },
+              'n-hid': { online: true, cpu: 5, ram: 50, ram_total: 1000, uptime: 3600 },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (body.method === 'public:getPingMetricStats') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              stats: [
+                { entity_id: 'n-pub', task_id: '17', name: '浙江移动', type: 'tcp', avg: 48, min: 40, max: 60, latest: 46, loss: 0 },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (body.method === 'public:getPublicPingTasks') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: [] }), { status: 200 });
+      }
+      if (body.method === 'common:getRecords') {
+        getRecordsCalls += 1;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              records: [{ task_id: 17, time: new Date().toISOString(), value: 46 }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      // 1. includeSlots: false (cron / test path) makes ZERO common:getRecords calls
+      const kvAlerts = createMemoryKV();
+      await fetchProbeStatus(
+        { TOPIC_MAP: kvAlerts },
+        { ...DEFAULT_CONFIG.probe, url: 'https://komari.example.com' },
+        { forceRefresh: true, skipCacheWrite: true, includeSlots: false }
+      );
+      expect(getRecordsCalls).toBe(0);
+
+      // 2. Ordering A: Admin populates shared cache first -> Visitor gets stripped billing & no hidden nodes
+      const kvA = createMemoryKV();
+      const envA = { TOPIC_MAP: kvA, BOT_TOKEN: '123456:TEST_PROBE', ADMIN_IDS: '10001', DEV_PREVIEW: 'true' };
+      await savePanelConfig(envA, {
+        probe: { provider: 'komari', url: 'https://komari.example.com', visibility: 'public', billingVisibility: 'admin' },
+      });
+
+      const adminFirst = await (
+        await worker.fetch(new Request('http://localhost:8787/api/probe', { headers: { 'X-Dev-Role': 'admin' } }), envA)
+      ).json();
+      expect(getRecordsCalls).toBe(1);
+      expect(adminFirst.nodes).toHaveLength(2);
+      const adminPub = adminFirst.nodes.find((n) => n.uuid === 'n-pub');
+      expect(adminPub.billing.price).toBe(10);
+      expect(adminPub.latency[0].slots).toHaveLength(12);
+
+      const visitorSecond = await (
+        await worker.fetch(new Request('http://localhost:8787/api/probe', { headers: { 'X-Dev-Role': 'visitor' } }), envA)
+      ).json();
+      expect(visitorSecond.cached).toBe(true);
+      expect(visitorSecond.nodes).toHaveLength(1);
+      expect(visitorSecond.nodes[0].uuid).toBe('n-pub');
+      expect(visitorSecond.nodes[0].billing).toBeUndefined();
+      expect(visitorSecond.nodes[0].latency[0].slots).toHaveLength(12);
+
+      // Expire the 15s metric cache while keeping 5-min slotsFetchedAt fresh -> metric refreshes with 0 getRecords calls!
+      const rawCache = JSON.parse(await kvA.get('cache:komari_probe'));
+      rawCache.cachedAt = Date.now() - 30_000;
+      await kvA.put('cache:komari_probe', JSON.stringify(rawCache));
+      const refreshed = await (
+        await worker.fetch(new Request('http://localhost:8787/api/probe', { headers: { 'X-Dev-Role': 'admin' } }), envA)
+      ).json();
+      expect(getRecordsCalls).toBe(1); // Reused 5-min slots with ZERO new getRecords calls!
+      expect(refreshed.nodes.find((n) => n.uuid === 'n-pub').latency[0].slots).toHaveLength(12);
+
+      // 3. Ordering B: Visitor populates shared cache first -> Admin still receives full billing on cache hit!
+      const kvB = createMemoryKV();
+      const envB = { TOPIC_MAP: kvB, BOT_TOKEN: '123456:TEST_PROBE', ADMIN_IDS: '10001', DEV_PREVIEW: 'true' };
+      await savePanelConfig(envB, {
+        probe: { provider: 'komari', url: 'https://komari.example.com', visibility: 'public', billingVisibility: 'admin' },
+      });
+
+      const visitorFirst = await (
+        await worker.fetch(new Request('http://localhost:8787/api/probe', { headers: { 'X-Dev-Role': 'visitor' } }), envB)
+      ).json();
+      expect(visitorFirst.nodes).toHaveLength(1);
+      expect(visitorFirst.nodes[0].billing).toBeUndefined();
+
+      const adminSecond = await (
+        await worker.fetch(new Request('http://localhost:8787/api/probe', { headers: { 'X-Dev-Role': 'admin' } }), envB)
+      ).json();
+      expect(adminSecond.cached).toBe(true);
+      expect(adminSecond.nodes).toHaveLength(2);
+      expect(adminSecond.nodes.find((n) => n.uuid === 'n-pub').billing.price).toBe(10);
+
+      // Enabling billingVisibility='public' exposes billing to visitors while still keeping hidden nodes private
+      await savePanelConfig(envB, { probe: { billingVisibility: 'public' } });
+      const visitorPublic = await (
+        await worker.fetch(new Request('http://localhost:8787/api/probe', { headers: { 'X-Dev-Role': 'visitor' } }), envB)
+      ).json();
+      expect(visitorPublic.nodes).toHaveLength(1);
+      expect(visitorPublic.nodes[0].billing.price).toBe(10);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('Custom Wallpaper (/setbg, server-owned fileId, /api/wallpaper proxy & probe scope privacy)', () => {
+  it('validates https-only URLs, prevents client fileId injection, survives PUT round-trips, and guards stale Settings', async () => {
+    expect(normalizeWallpaperUrl('https://cdn.example.com/bg.webp')).toBe('https://cdn.example.com/bg.webp');
+    expect(normalizeWallpaperUrl('http://insecure.example.com/bg.jpg')).toBe('');
+    expect(normalizeWallpaperUrl('javascript:alert(1)')).toBe('');
+    expect(normalizeWallpaperUrl('https://cdn.example.com/a"b.jpg')).toBe('');
+    expect(normalizeWallpaperUrl('https://cdn.example.com/a)b.jpg')).toBe('');
+
+    const kv = createMemoryKV();
+    const env = { TOPIC_MAP: kv, BOT_TOKEN: '123456:WP_TEST', ADMIN_IDS: '10001', DEV_PREVIEW: 'true' };
+
+    // 1. Client PUT cannot inject an arbitrary fileId
+    const injectRes = await worker.fetch(
+      new Request('http://localhost:8787/api/admin/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Dev-Role': 'admin' },
+        body: JSON.stringify({
+          ui: {
+            wallpaper: {
+              mode: 'telegram',
+              fileId: 'AgACAgUAAxkBAAI_INJECTED_ATTACKER_FILEID_12345',
+              blur: 10,
+              veil: 50,
+            },
+          },
+        }),
+      }),
+      env
+    );
+    expect(injectRes.status).toBe(200);
+    const afterInject = await loadPanelConfig(env);
+    expect(afterInject.ui.wallpaper.fileId).toBe('');
+    expect(afterInject.ui.wallpaper.mode).toBe('off');
+
+    // 2. Server-owned /setbg saves fileId & updatedAt cleanly
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url, opts) => {
+      const s = String(url);
+      if (s.includes('/sendMessage')) {
+        tgCalls.push(JSON.parse(opts.body));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+
+    try {
+      // Oversized > 8MB document is rejected
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 10,
+            from: { id: 10001, first_name: 'Owner' },
+            chat: { id: 10001, type: 'private' },
+            caption: '/setbg',
+            document: {
+              file_id: 'BQACAgUAAxkBAAI_HUGE_FILE_1234567890',
+              mime_type: 'image/png',
+              file_name: '5k.png',
+              file_size: 12 * 1024 * 1024,
+            },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls[tgCalls.length - 1].text).toContain('8 MB');
+      expect((await loadPanelConfig(env)).ui.wallpaper.fileId).toBe('');
+
+      // Valid photo with caption /setbg is accepted and stored
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 11,
+            from: { id: 10001, first_name: 'Owner' },
+            chat: { id: 10001, type: 'private' },
+            caption: '/setbg',
+            photo: [
+              { file_id: 'AgACAgUAAxkBAAI_SMALL_11111111111111', file_size: 20000 },
+              { file_id: 'AgACAgUAAxkBAAI_VALID_WALLPAPER_222222', file_size: 260000 },
+            ],
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const afterSetBg = await loadPanelConfig(env);
+      expect(afterSetBg.ui.wallpaper.mode).toBe('telegram');
+      expect(afterSetBg.ui.wallpaper.fileId).toBe('AgACAgUAAxkBAAI_VALID_WALLPAPER_222222');
+      expect(afterSetBg.ui.wallpaper.updatedAt).toBeGreaterThan(0);
+
+      // Admin config exposes hasFile=true and NEVER exposes raw fileId
+      const adminSnap = sanitizeAdminConfig(afterSetBg, env);
+      expect(adminSnap.ui.wallpaper.hasFile).toBe(true);
+      expect(adminSnap.ui.wallpaper.fileId).toBeUndefined();
+
+      // 3. Stale Settings PUT (baseUpdatedAt: 0 < updatedAt) does NOT revert or clear a newer /setbg upload
+      await worker.fetch(
+        new Request('http://localhost:8787/api/admin/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Dev-Role': 'admin' },
+          body: JSON.stringify({
+            profile: { bio: 'updated bio' },
+            ui: { wallpaper: { mode: 'off', clearFile: true, blur: 8, veil: 60, baseUpdatedAt: 0 } },
+          }),
+        }),
+        env
+      );
+      const afterStalePut = await loadPanelConfig(env);
+      expect(afterStalePut.ui.wallpaper.mode).toBe('telegram');
+      expect(afterStalePut.ui.wallpaper.fileId).toBe('AgACAgUAAxkBAAI_VALID_WALLPAPER_222222');
+      expect(afterStalePut.ui.wallpaper.blur).toBe(8);
+      expect(afterStalePut.ui.wallpaper.veil).toBe(60);
+
+      // 4. Fresh Settings PUT turning mode='off' keeps fileId intact so toggling back on works!
+      await worker.fetch(
+        new Request('http://localhost:8787/api/admin/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Dev-Role': 'admin' },
+          body: JSON.stringify({
+            ui: { wallpaper: { mode: 'off', baseUpdatedAt: afterStalePut.ui.wallpaper.updatedAt } },
+          }),
+        }),
+        env
+      );
+      const afterOff = await loadPanelConfig(env);
+      expect(afterOff.ui.wallpaper.mode).toBe('off');
+      expect(afterOff.ui.wallpaper.fileId).toBe('AgACAgUAAxkBAAI_VALID_WALLPAPER_222222');
+
+      // Turn back on without re-uploading
+      await worker.fetch(
+        new Request('http://localhost:8787/api/admin/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Dev-Role': 'admin' },
+          body: JSON.stringify({
+            ui: { wallpaper: { mode: 'telegram', baseUpdatedAt: afterOff.ui.wallpaper.updatedAt } },
+          }),
+        }),
+        env
+      );
+      const afterBackOn = await loadPanelConfig(env);
+      expect(afterBackOn.ui.wallpaper.mode).toBe('telegram');
+
+      // 5. Public config hides probe-scoped wallpaper when probe tab is hidden for non-admins
+      await savePanelConfig(env, { probe: { visibility: 'private', url: 'https://komari.example.com' } });
+      const latestCfg = await loadPanelConfig(env);
+      const guestPub = sanitizePublicConfig(latestCfg, env, false, 'https://panel.test');
+      const adminPub = sanitizePublicConfig(latestCfg, env, true, 'https://panel.test');
+      expect(guestPub.ui.wallpaper.enabled).toBe(false);
+      expect(guestPub.ui.wallpaper.src).toBe('');
+      expect(adminPub.ui.wallpaper.enabled).toBe(true);
+      expect(adminPub.ui.wallpaper.src).toMatch(/^\/api\/wallpaper\?id=wp_[a-z0-9]+&v=\d+$/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('streams /api/wallpaper with strict image whitelist, nosniff, and immutable vs no-store version cache headers', async () => {
+    clearWallpaperFilePathCache();
+    expect(resolveWallpaperMimeType('photos/bg.webp')).toBe('image/webp');
+    expect(resolveWallpaperMimeType('photos/bg.jpg')).toBe('image/jpeg');
+    expect(resolveWallpaperMimeType('photos/anim.gif')).toBe('');
+    expect(resolveWallpaperMimeType('photos/xss.svg')).toBe('');
+
+    const kv = createMemoryKV();
+    const env = { TOPIC_MAP: kv, BOT_TOKEN: '123456:WP_PROXY', ADMIN_IDS: '10001' };
+    const ts = 1795950000123;
+    await savePanelConfig(
+      env,
+      { ui: { wallpaper: { mode: 'telegram', fileId: 'AgACAgUAAxkBAAI_PROXY_FILE_333333', updatedAt: ts } } },
+      { allowServerWallpaper: true }
+    );
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url) => {
+      const s = String(url);
+      if (s.includes('/getFile')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { file_path: 'photos/wall.webp', file_size: 4096 } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/file/bot123456:WP_PROXY/photos/wall.webp')) {
+        return new Response(new Uint8Array([82, 73, 70, 70]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '4' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    try {
+      // Matching ?v= gets immutable long cache + whitelisted image/webp + nosniff (ignoring upstream octet-stream!)
+      const matchRes = await worker.fetch(new Request(`https://panel.test/api/wallpaper?v=${ts}`), env);
+      expect(matchRes.status).toBe(200);
+      expect(matchRes.headers.get('Content-Type')).toBe('image/webp');
+      expect(matchRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(matchRes.headers.get('Cache-Control')).toContain('immutable');
+
+      // Multi-photo gallery: ?id= selects specific photo without exposing fileId, and multi-URL parses newline list
+      const multiSaved = await savePanelConfig(
+        env,
+        {
+          ui: {
+            wallpaper: {
+              mode: 'telegram',
+              files: [
+                { id: 'wp_aaa111', fileId: 'AgACAgUAAxkBAAI_PROXY_FILE_333333', updatedAt: ts },
+                { id: 'wp_bbb222', fileId: 'AgACAgUAAxkBAAI_PROXY_FILE_444444', updatedAt: ts + 10 },
+              ],
+              updatedAt: ts + 10,
+            },
+          },
+        },
+        { allowServerWallpaper: true }
+      );
+      const multiPub = sanitizePublicConfig(multiSaved, env, true, 'https://panel.test');
+      expect(multiPub.ui.wallpaper.srcs).toEqual([
+        `/api/wallpaper?id=wp_aaa111&v=${ts}`,
+        `/api/wallpaper?id=wp_bbb222&v=${ts + 10}`,
+      ]);
+      const byIdRes = await worker.fetch(
+        new Request(`https://panel.test/api/wallpaper?id=wp_aaa111&v=${ts}`),
+        env
+      );
+      expect(byIdRes.status).toBe(200);
+
+      // Mismatched ?v= on a private-probe wallpaper returns 404 (prevents unauthenticated discovery & DoS)
+      const privateMissRes = await worker.fetch(new Request('https://panel.test/api/wallpaper?v=9999999'), env);
+      expect(privateMissRes.status).toBe(404);
+      expect(privateMissRes.headers.get('Cache-Control')).toBe('no-store');
+
+      // On a public wallpaper, mismatched ?v= returns 302 redirect to canonical ?v= with ZERO Telegram fetches
+      await savePanelConfig(env, { probe: { visibility: 'public', url: 'https://komari.example.com' } });
+      const redirectRes = await worker.fetch(
+        new Request('https://panel.test/api/wallpaper?id=wp_aaa111&v=random999'),
+        env
+      );
+      expect(redirectRes.status).toBe(302);
+      expect(redirectRes.headers.get('Location')).toBe(`/api/wallpaper?id=wp_aaa111&v=${ts}`);
+      expect(redirectRes.headers.get('Cache-Control')).toBe('no-store');
+
+      // Multi-line URL mode strips invalid lines and exposes clean https:// srcs array
+      const urlSaved = await savePanelConfig(env, {
+        ui: {
+          wallpaper: {
+            mode: 'url',
+            url: 'https://ooo.rose999.ccwu.cc/random-bg/xiaohongshu\nhttp://bad.example.com/x.jpg\nhttps://cdn.example.com/2.webp',
+            baseUpdatedAt: ts + 10,
+          },
+        },
+      });
+      const urlPub = sanitizePublicConfig(urlSaved, env, false, 'https://panel.test');
+      expect(urlPub.ui.wallpaper.srcs).toEqual([
+        'https://ooo.rose999.ccwu.cc/random-bg/xiaohongshu',
+        'https://cdn.example.com/2.webp',
+      ]);
+
+      // Fast loader skips D1 and reads KV wallpaper directly
+      const fastWp = await loadWallpaperConfigFast(env);
+      expect(fastWp.fileId).toBe('AgACAgUAAxkBAAI_PROXY_FILE_333333');
+
+      // Turning mode off immediately returns 404 from /api/wallpaper
+      await savePanelConfig(env, { ui: { wallpaper: { mode: 'off', baseUpdatedAt: ts + 10 } } });
+      const offRes = await worker.fetch(new Request(`https://panel.test/api/wallpaper?v=${ts}`), env);
+      expect(offRes.status).toBe(404);
+    } finally {
+      globalThis.fetch = origFetch;
+      clearWallpaperFilePathCache();
+    }
+  });
+
+  it('clears await_wallpaper when admin switches to /set or /add so sticker capture is never blocked', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      WEBHOOK_SECRET: 'sec_test',
+      ADMIN_IDS: '999',
+      TOPIC_MAP: kv,
+    };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url) => {
+      const u = String(url);
+      if (u.includes('/sendMessage')) {
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+
+    try {
+      const sendUpdate = (message) =>
+        worker.fetch(
+          new Request('https://panel.test/webhook', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Telegram-Bot-Api-Secret-Token': 'sec_test',
+            },
+            body: JSON.stringify({ update_id: Math.floor(Math.random() * 1e6), message }),
+          }),
+          env
+        );
+
+      // 1. Admin enters /setbg wait state
+      await sendUpdate({
+        message_id: 101,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/setbg',
+      });
+      expect(await kv.get('await_wallpaper:999')).toBe('1');
+
+      // 2. Admin changes mind and runs /set, then sends a sticker
+      await sendUpdate({
+        message_id: 102,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/set',
+      });
+      expect(await kv.get('await_wallpaper:999')).toBeNull();
+      expect(await kv.get('await_badge:999')).toBe('1');
+
+      await sendUpdate({
+        message_id: 103,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        sticker: {
+          file_id: 'CAACAgUAAxkBAAI_BADGE_TEST_1',
+          file_unique_id: 'uniq_badge_1',
+          is_animated: false,
+          is_video: false,
+          emoji: '🌹',
+        },
+      });
+      const cfg = await loadPanelConfig(env);
+      expect(cfg.profile.emblem.type).toBe('tg_sticker');
+      expect(cfg.profile.emblem.fileId).toBe('CAACAgUAAxkBAAI_BADGE_TEST_1');
+
+      // 3. Re-enter /setbg and switch to /add -> await_wallpaper must also be cleared
+      await sendUpdate({
+        message_id: 104,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/setbg',
+      });
+      expect(await kv.get('await_wallpaper:999')).toBe('1');
+
+      await sendUpdate({
+        message_id: 105,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/add',
+      });
+      expect(await kv.get('await_wallpaper:999')).toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('normalizes profile banner config, guards stale uploads, never leaks file_id, and clamps aspect ratios', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      WEBHOOK_SECRET: 'sec_test',
+      ADMIN_IDS: '999',
+      TOPIC_MAP: kv,
+    };
+
+    // Ratio clamping helper
+    expect(clampBannerAspectRatio(0)).toBe(2.8);
+    expect(clampBannerAspectRatio(1.5)).toBe(2.5);
+    expect(clampBannerAspectRatio(2.64)).toBe(2.64);
+    expect(clampBannerAspectRatio(6.4)).toBe(3.4);
+
+    // Client save cannot inject raw fileId and defaults to portrait-friendly focal point (50, 30)
+    const injected = await savePanelConfig(env, {
+      ui: {
+        banner: {
+          mode: 'telegram',
+          fileId: 'AgACAgUAAxkBAAI_SPOOFED_BANNER_001',
+          fx: 140,
+          fy: -10,
+        },
+      },
+    });
+    expect(injected.ui.banner.mode).toBe('off');
+    expect(injected.ui.banner.fileId).toBe('');
+    expect(injected.ui.banner.fx).toBe(100);
+    expect(injected.ui.banner.fy).toBe(0);
+
+    // Server upload via /setbanner stores file, dimensions, and portrait-friendly 50/30 default
+    const ts = 1796127000000;
+    const saved = await savePanelConfig(
+      env,
+      {
+        ui: {
+          banner: {
+            mode: 'telegram',
+            fileId: 'AgACAgUAAxkBAAI_REAL_BANNER_12345',
+            files: [
+              {
+                id: 'bn_test0001',
+                fileId: 'AgACAgUAAxkBAAI_REAL_BANNER_12345',
+                width: 1280,
+                height: 492,
+                fx: 50,
+                fy: 30,
+                updatedAt: ts,
+              },
+            ],
+            fx: 50,
+            fy: 30,
+            ratio: 2.602,
+            updatedAt: ts,
+          },
+        },
+      },
+      { allowServerBanner: true }
+    );
+
+    // Public config never leaks fileId and remains visible even when probe is private and wallpaper is off
+    const pub = sanitizePublicConfig(
+      { ...saved, probe: { ...saved.probe, visibility: 'private' } },
+      env,
+      false,
+      'https://panel.test'
+    );
+    expect(pub.ui.banner.enabled).toBe(true);
+    expect(pub.ui.banner.src).toBe(`/api/banner?id=bn_test0001&v=${ts}`);
+    expect(pub.ui.banner.fx).toBe(50);
+    expect(pub.ui.banner.fy).toBe(30);
+    expect(pub.ui.banner.aspectRatio).toBe(2.602);
+    expect(pub.ui.banner.width).toBe(1280);
+    expect(pub.ui.banner.height).toBe(492);
+    expect(JSON.stringify(pub)).not.toContain('AgACAgUAAxkBAAI_REAL_BANNER_12345');
+
+    // Admin config also never leaks raw fileId
+    const adm = sanitizeAdminConfig(saved, env);
+    expect(adm.ui.banner.hasFile).toBe(true);
+    expect(adm.ui.banner.previewUrl).toBe(`/api/banner?id=bn_test0001&v=${ts}`);
+    expect(JSON.stringify(adm)).not.toContain('AgACAgUAAxkBAAI_REAL_BANNER_12345');
+
+    // Stale Settings payload (baseUpdatedAt < server updatedAt) cannot overwrite or clear the newer /setbanner upload
+    const afterStale = await savePanelConfig(env, {
+      ui: {
+        banner: {
+          mode: 'off',
+          clearFile: true,
+          fx: 20,
+          fy: 80,
+          baseUpdatedAt: ts - 5000,
+        },
+      },
+    });
+    expect(afterStale.ui.banner.mode).toBe('telegram');
+    expect(afterStale.ui.banner.files).toHaveLength(1);
+    expect(afterStale.ui.banner.fx).toBe(50);
+    expect(afterStale.ui.banner.fy).toBe(30);
+
+    // Fresh Settings payload can update focal point and keep files[0] synchronized
+    const afterFocal = await savePanelConfig(env, {
+      ui: {
+        banner: {
+          mode: 'telegram',
+          fx: 42,
+          fy: 24,
+          baseUpdatedAt: ts,
+        },
+      },
+    });
+    expect(afterFocal.ui.banner.fx).toBe(42);
+    expect(afterFocal.ui.banner.fy).toBe(24);
+    expect(afterFocal.ui.banner.files[0].fx).toBe(42);
+    expect(afterFocal.ui.banner.files[0].fy).toBe(24);
+
+    // URL mode validates HTTPS-only and strips invalid URLs
+    const normalizedBadUrl = normalizeBanner(DEFAULT_BANNER, { mode: 'url', url: 'javascript:alert(1)' });
+    expect(normalizedBadUrl.url).toBe('');
+    const normalizedGoodUrl = normalizeBanner(DEFAULT_BANNER, {
+      mode: 'url',
+      url: 'https://img.example.com/trio.webp',
+      fx: 55,
+      fy: 28,
+      ratio: 2.75,
+    });
+    expect(normalizedGoodUrl.url).toBe('https://img.example.com/trio.webp');
+    expect(normalizedGoodUrl.ratio).toBe(2.75);
+  });
+
+  it('handles /setbanner photo capture (picking >=1280px tier), 2MB doc limit, mutual exclusion, DM reply guard, and /api/banner streaming', async () => {
+    clearWallpaperFilePathCache();
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      WEBHOOK_SECRET: 'sec_test',
+      ADMIN_IDS: '999',
+      TOPIC_MAP: kv,
+    };
+    const origFetch = globalThis.fetch;
+    const sentMessages = [];
+    let getFileCalls = 0;
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const u = String(url);
+      if (u.includes('/sendMessage')) {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        sentMessages.push(body);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sentMessages.length + 500 } }), {
+          status: 200,
+        });
+      }
+      if (u.includes('/getFile')) {
+        getFileCalls += 1;
+        return new Response(
+          JSON.stringify({ ok: true, result: { file_path: 'photos/banner_1280.jpg', file_size: 240_000 } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('api.telegram.org/file/bot123456:TEST_TOKEN/photos/banner_1280.jpg')) {
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+          status: 200,
+          headers: { 'Content-Length': '4' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+
+    try {
+      const commands = buildBotCommandSets({});
+      expect(commands.adminPrivateCommands.some((c) => c.command === 'settop')).toBe(true);
+
+      const sendUpdate = (message) =>
+        worker.fetch(
+          new Request('https://panel.test/webhook', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Telegram-Bot-Api-Secret-Token': 'sec_test',
+            },
+            body: JSON.stringify({ update_id: Math.floor(Math.random() * 1e6), message }),
+          }),
+          env
+        );
+
+      // Entering /settop clears await_wallpaper so wait states stay mutually exclusive
+      await kv.put('await_wallpaper:999', '1');
+      await sendUpdate({
+        message_id: 201,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/settop',
+      });
+      expect(await kv.get('await_banner:999')).toBe('1');
+      expect(await kv.get('await_wallpaper:999')).toBeNull();
+
+      // Oversized (>2MB) document is rejected while keeping wait state cleanly usable
+      await sendUpdate({
+        message_id: 202,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        document: {
+          file_id: 'BQACAgUAAxkBAAI_HUGE_BANNER_001',
+          mime_type: 'image/png',
+          file_name: 'huge.png',
+          file_size: 3 * 1024 * 1024,
+        },
+      });
+      expect(sentMessages[sentMessages.length - 1].text).toContain('2 MB');
+
+      // Sending a multi-tier photo selects the smallest tier >= 1280px wide (not the oversized 2560px tier)
+      await sendUpdate({
+        message_id: 203,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        photo: [
+          { file_id: 'AgACAgUAAxkBAAI_TIER_320_000001', width: 320, height: 120, file_size: 12_000 },
+          { file_id: 'AgACAgUAAxkBAAI_TIER_800_000002', width: 800, height: 300, file_size: 48_000 },
+          { file_id: 'AgACAgUAAxkBAAI_TIER_1280_00003', width: 1280, height: 480, file_size: 140_000 },
+          { file_id: 'AgACAgUAAxkBAAI_TIER_2560_00004', width: 2560, height: 960, file_size: 620_000 },
+        ],
+      });
+      expect(await kv.get('await_banner:999')).toBeNull();
+
+      const fastBanner = await loadBannerConfigFast(env);
+      expect(fastBanner.mode).toBe('telegram');
+      expect(fastBanner.fileId).toBe('AgACAgUAAxkBAAI_TIER_1280_00003');
+      expect(fastBanner.files[0].width).toBe(1280);
+      expect(fastBanner.files[0].height).toBe(480);
+      expect(fastBanner.fx).toBe(50);
+      expect(fastBanner.fy).toBe(30);
+
+      // /api/banner streams cleanly even when wallpaper is off and probe is private
+      const bnId = fastBanner.files[0].id;
+      const bnVer = fastBanner.files[0].updatedAt;
+      const okRes = await worker.fetch(new Request(`https://panel.test/api/banner?id=${bnId}&v=${bnVer}`), env);
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get('Content-Type')).toBe('image/jpeg');
+      expect(okRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(okRes.headers.get('Cache-Control')).toContain('immutable');
+      expect(getFileCalls).toBe(1);
+
+      // Mismatched ?v= redirects to canonical ?id=...&v=... with zero Telegram fetches
+      const redirRes = await worker.fetch(new Request(`https://panel.test/api/banner?id=${bnId}&v=stale999`), env);
+      expect(redirRes.status).toBe(302);
+      expect(redirRes.headers.get('Location')).toBe(`/api/banner?id=${bnId}&v=${bnVer}`);
+      expect(getFileCalls).toBe(1);
+
+      // /settop clear (and legacy alias /setbanner clear) disables and removes the banner
+      await sendUpdate({
+        message_id: 204,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/settop clear',
+      });
+      const cleared = await loadBannerConfigFast(env);
+      expect(cleared.mode).toBe('off');
+      expect(cleared.files).toEqual([]);
+      const goneRes = await worker.fetch(new Request(`https://panel.test/api/banner?id=${bnId}&v=${bnVer}`), env);
+      expect(goneRes.status).toBe(404);
+
+      // Backward-compatible /setbanner alias still enters wait mode
+      await sendUpdate({
+        message_id: 205,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 'Owner' },
+        text: '/setbanner',
+      });
+      expect(await kv.get('await_banner:999')).toBe('1');
+    } finally {
+      globalThis.fetch = origFetch;
+      clearWallpaperFilePathCache();
+    }
+  });
+
+  it('silently holds probation messages without polluting notification group, auto-bans obvious TG ad blasts, and defeats obfuscated USDT variants', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:SPAM_HARDEN',
+      WEBHOOK_SECRET: 'sec_test',
+      ADMIN_IDS: '10001',
+      SUPERGROUP_ID: '-100888999',
+      TOPIC_MAP: kv,
+    };
+
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const u = String(url);
+      const method = u.split('/').pop();
+      const body = init?.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 900 + tgCalls.length } }), {
+        status: 200,
+      });
+    });
+
+    try {
+      // 1. Default smartFilter (blockFirstLink: true) + probation (notifyInChat: false):
+      //    first-message non-whitelisted link goes silently into Blocked Logs (recoverable spam_hold)
+      //    -> ZERO createForumTopic, ZERO sendMessage to notification group, NOT permanently banned!
+      await kv.put('verified:88001', 'emoji:v1');
+      await kv.put('probation:88001', JSON.stringify({ left: 3, until: Date.now() + 3600 * 1000 }));
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 701,
+            from: { id: 88001, first_name: 'MaybeHuman' },
+            chat: { id: 88001, type: 'private' },
+            text: '你好，这是我的博客 https://myblog.example.org/post',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls).toHaveLength(0);
+      const firstLinkOverview = await getBlockedSpamOverview(env);
+      expect(firstLinkOverview.logs.some((l) => l.uid === '88001' && l.reason === 'first_link' && l.recoverable)).toBe(
+        true
+      );
+      expect(await kv.get('banned:88001')).toBeNull();
+
+      // 2. Real-world TG ad blast after passing verification (even with empty blockedKeywords!)
+      //    -> instant silent drop + permanent auto-ban + ZERO topic + ZERO notification + logged as ad_blast
+      await kv.put('verified:8474169955', 'emoji:v1');
+      await kv.put('probation:8474169955', JSON.stringify({ left: 3, until: Date.now() + 3600 * 1000 }));
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 702,
+            from: { id: 8474169955, first_name: 'Saurabh', last_name: 'Raut' },
+            chat: { id: 8474169955, type: 'private' },
+            text: '💥 四百万月活用户的选择\n🔥 快搜百万 usdt 拉新活动来袭，流量价格即将暴涨！\n💥 现在购买广告，锁定低价！\n🎁 点击这里购买广告并领取内部5折优惠券\n退订广告',
+            entities: [{ type: 'text_link', offset: 48, length: 8, url: 'https://ad.spam.example' }],
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls).toHaveLength(0);
+      expect(await kv.get('banned:8474169955')).toBe('1');
+      expect((await getVisitorDetail(env, '8474169955')).pendingReview).toEqual([]);
+      const overview = await getBlockedSpamOverview(env);
+      expect(overview.logs.some((l) => l.uid === '8474169955' && l.reason === 'ad_blast')).toBe(true);
+
+      // 3. Hardened USDT de-obfuscation: soft hyphen, CGJ, combining marks, small caps, homoglyphs, separators, text_link URL
+      const variants = [
+        { text: '快搜百万 u\u00ADsdt 活动' },
+        { text: '快搜百万 u\u034Fsdt 活动' },
+        { text: '快搜百万 u\u0301sd\u0301t 活动' },
+        { text: '快搜百万 ᴜꜱᴅᴛ 活动' },
+        { text: '快搜百万 ստԁт 活动' },
+        { text: '快搜百万 u.s.d.t 活动' },
+        { text: '快搜百万 u s d t 活动' },
+        { text: '点击领取', entities: [{ type: 'text_link', offset: 0, length: 4, url: 'https://pay.example/usdt-promo' }] },
+      ];
+      for (const variant of variants) {
+        const res = assessIncomingRisk({ ...variant, from: { first_name: 'Spammer' } }, { blockedKeywords: 'USDT' });
+        expect(res.isBlockedKeyword).toBe(true);
+        expect(res.matchedKeyword).toBe('usdt');
+      }
+
+      // Normal human message mentioning a coupon (no link, not an ad blast) must NOT trigger ad_blast
+      const innocent = assessIncomingRisk(
+        { text: '刚才领了一张咖啡优惠券，谢谢分享！', from: { first_name: 'Friend' } },
+        { blockedKeywords: 'USDT' }
+      );
+      expect(innocent.isBlockedKeyword).toBe(false);
+      expect(innocent.isObviousSpamAd).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('Witty comment-reply signature (ui.comment & POST /api/admin/comment)', () => {
+  it('normalizes comment fields, strips zero-width chars, clamps likes, and hides disabled comments from public config', () => {
+    const clean = normalizeComment(undefined, {
+      enabled: true,
+      name: '  AAAAA\u200B建材批发韩总  ',
+      replyName: '韩总本总',
+      meta: '3小时前 日本',
+      top: { text: '你在学术界对我毫无威胁\uFEFF👨‍💻', likes: 99999999 },
+      reply: { text: '但在教育界能让我身败名裂', likes: -12 },
+      showAuthorTag: true,
+    });
+    expect(clean.enabled).toBe(true);
+    expect(clean.name).toBe('AAAAA建材批发韩总');
+    expect(clean.replyName).toBe('韩总本总');
+    expect(clean.top.text).toBe('你在学术界对我毫无威胁👨‍💻');
+    expect(clean.top.likes).toBe(9999999);
+    expect(clean.reply.likes).toBe(0);
+    expect(clean.showAuthorTag).toBe(true);
+
+    const disabledPublic = sanitizePublicConfig(
+      { ...DEFAULT_CONFIG, ui: { ...DEFAULT_CONFIG.ui, comment: { ...clean, enabled: false } } },
+      {}
+    );
+    expect(disabledPublic.ui.comment).toEqual({ enabled: false });
+
+    const enabledPublic = sanitizePublicConfig(
+      { ...DEFAULT_CONFIG, ui: { ...DEFAULT_CONFIG.ui, comment: clean } },
+      {}
+    );
+    expect(enabledPublic.ui.comment.enabled).toBe(true);
+    expect(enabledPublic.ui.comment.top.text).toBe('你在学术界对我毫无威胁👨‍💻');
+
+    const adminCopy = sanitizeAdminConfig(
+      { ...DEFAULT_CONFIG, ui: { ...DEFAULT_CONFIG.ui, comment: { ...clean, enabled: false } } },
+      {}
+    );
+    expect(adminCopy.ui.comment.enabled).toBe(false);
+    expect(adminCopy.ui.comment.top.text).toBe('你在学术界对我毫无威胁👨‍💻');
+  });
+
+  it('enforces admin auth on POST /api/admin/comment and updates lines without clobbering existing banner', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      TOPIC_MAP: kv,
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      ADMIN_IDS: '9001',
+    };
+    await savePanelConfig(
+      env,
+      { ui: { banner: { mode: 'url', url: 'https://img.example/banner.webp', fx: 50, fy: 25 } } },
+      { allowServerBanner: true }
+    );
+
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const visitorInit = await signInitData(
+      { user: JSON.stringify({ id: 777, first_name: 'Guest' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    const denied = await worker.fetch(
+      new Request('https://panel.test/api/admin/comment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': visitorInit },
+        body: JSON.stringify({ enabled: true, top: { text: 'hijack' } }),
+      }),
+      env
+    );
+    expect(denied.status).toBe(403);
+
+    const adminInit = await signInitData(
+      { user: JSON.stringify({ id: 9001, first_name: 'Rose' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    const res = await worker.fetch(
+      new Request('https://panel.test/api/admin/comment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+        body: JSON.stringify({
+          enabled: true,
+          name: 'Rose',
+          meta: '刚刚 日本',
+          top: { text: '平时比较高冷', likes: 520 },
+          reply: { text: '其实手机一直握在手里', likes: 1314 },
+        }),
+      }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(data.config.ui.comment.enabled).toBe(true);
+    expect(data.config.ui.comment.top.text).toBe('平时比较高冷');
+    expect(data.config.ui.comment.reply.text).toBe('其实手机一直握在手里');
+    expect(data.config.ui.banner.enabled).toBe(true);
+    expect(data.config.ui.banner.src).toBe('https://img.example/banner.webp');
+  });
 });
